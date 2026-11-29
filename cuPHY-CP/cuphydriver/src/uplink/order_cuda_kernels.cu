@@ -82,6 +82,18 @@ __device__ __forceinline__ uint16_t get_eaxc_index(uint16_t* eAxC_map, int eAxC_
     return 0;
 }
 
+// Unknown eAxC. Callers that write IQ must drop the packet. Returning 0 would
+// alias the flow onto antenna 0.
+__device__ __forceinline__ uint16_t get_eaxc_index_or_miss(uint16_t* eAxC_map, int eAxC_num, uint16_t eAxC_id)
+{
+    for(int i = 0; i < eAxC_num; i++)
+    {
+        if(eAxC_map[i] == eAxC_id)
+            return static_cast<uint16_t>(i);
+    }
+    return 0xFFFF;
+}
+
 // CWE-787 mitigation for the O-RAN U-plane copy/decompress paths below.
 //
 // oran_get_offset_from_hdr() converts symbolId/startPrb (read from an untrusted
@@ -3775,7 +3787,10 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
 
                             const uint16_t ecpri_payload_length_tmp = oran_umsg_get_ecpri_payload(pkt_thread);
                             uint8_t*       pkt_dst_buf              = pcap_buffer_cell + (offset * max_pkt_size);
-                            const uint16_t pkt_size                 = (ORAN_ETH_HDR_SIZE + sizeof(oran_ecpri_hdr) + ecpri_payload_length_tmp);
+                            uint32_t       pkt_size_u               = ORAN_ETH_HDR_SIZE + sizeof(oran_ecpri_hdr) + ecpri_payload_length_tmp;
+                            if(pkt_size_u > max_pkt_size)
+                                pkt_size_u = max_pkt_size;
+                            const uint16_t pkt_size                 = static_cast<uint16_t>(pkt_size_u);
 
                             for(uint32_t index_copy = laneId; index_copy < pkt_size; index_copy += WARP_SIZE)
                             {
@@ -3810,7 +3825,9 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                 }
 
                 const uint8_t seq_id_pkt = oran_get_sequence_id(pkt_thread);
-                const uint16_t ecpri_payload_length = oran_umsg_get_ecpri_payload(pkt_thread);
+                const uint32_t ecpri_hdr_overhead = ORAN_ETH_HDR_SIZE + sizeof(oran_ecpri_hdr);
+                const uint16_t ecpri_payload_cap = static_cast<uint16_t>(max_pkt_size > ecpri_hdr_overhead ? max_pkt_size - ecpri_hdr_overhead : 0);
+                const uint16_t ecpri_payload_length = min(oran_umsg_get_ecpri_payload(pkt_thread), ecpri_payload_cap);
                 int32_t full_slot_diff = calculate_slot_difference(frameId, frameId_pkt, subframeId, subframeId_pkt, slotId, slotId_pkt);
 
                 if ( full_slot_diff > 0 ) //Only keep packets that are in the future slots
@@ -3843,7 +3860,8 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                     if(ecpri_hdr_sanity_check(pkt_thread) == false)
                     {
                         printf("ERROR malformatted eCPRI header... block %d thread %d\n", blockIdx.x, threadIdx.x);
-                        //break;
+                        sanity_check = false;
+                        break;
                     }
                     const uint16_t startPRB_offset_idx_0 = 0;
                     const uint16_t startPRB_offset_idx_1 = 0;
@@ -3860,26 +3878,40 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                         uint16_t num_prb = oran_umsg_get_num_prb_from_section_buf(section_buf);
                         const uint16_t section_id = oran_umsg_get_section_id_from_section_buf(section_buf);
                         const uint16_t start_prb = oran_umsg_get_start_prb_from_section_buf(section_buf);
+                        // O-RAN numPrbu 0 means "rest of this symbol", not 273. Cap to the
+                        // buffer stride so the later section cursor cannot walk off the mbuf.
+                        // The length check applies to SINGLE_SECT_MODE too: this lab's RUs
+                        // are ru_type 1, and skipping it let a short packet claim 273 PRBs.
+                        const uint32_t prb_geom = (srs_enable==ORDER_KERNEL_SRS_ENABLE) ? srs_prb_x_port_x_symbol_cell
+                            : (section_id < prach_section_id_0 ? pusch_prb_x_port_x_symbol_cell : prach_prb_x_port_x_symbol_cell);
                         if(num_prb==0)
-                            num_prb=ORAN_MAX_PRB_X_SLOT;
+                        {
+                            if(start_prb >= prb_geom)
+                            {
+                                sanity_check = false;
+                                break;
+                            }
+                            num_prb = static_cast<uint16_t>(prb_geom - start_prb);
+                        }
                         const uint16_t prb_buffer_size = compressed_prb_size * num_prb;
 
-                        //WAR added for ru_type::SINGLE_SECT_MODE O-RU to pass. Will remove it when new FW is applied to fix the erronous ecpri payload length
-                        if(ru_type_cell != SINGLE_SECT_MODE && current_length + prb_buffer_size + ORAN_IQ_UNCOMPRESSED_SECTION_OVERHEAD > ecpri_payload_length)
+                        if(static_cast<uint32_t>(current_length) + prb_buffer_size + ORAN_IQ_UNCOMPRESSED_SECTION_OVERHEAD > ecpri_payload_length)
                         {
                             sanity_check = false;
                             break;
                         }
                         uint8_t *pkt_offset_ptr = section_buf + ORAN_IQ_UNCOMPRESSED_SECTION_OVERHEAD;
-                        uint8_t *gbuf_offset_ptr;
+                        uint8_t *gbuf_offset_ptr = nullptr;
                         uint8_t *gbuf_offset_ptr_srs = NULL;
-                        uint8_t *buffer;
+                        uint8_t *buffer = nullptr;
                         bool combined_srs_packet = false;
+                        uint16_t flow = 0xFFFF;
 
                         if constexpr (srs_enable==ORDER_KERNEL_SRS_ENABLE){
                             buffer = srs_buffer_cell;
-                            gbuf_offset_ptr = buffer + oran_srs_get_offset_from_hdr(pkt_thread, (uint16_t)get_eaxc_index(srs_eAxC_map_cell, srs_eAxC_num_cell,
-                                                                            oran_umsg_get_flowid(pkt_thread)),
+                            flow = get_eaxc_index_or_miss(srs_eAxC_map_cell, srs_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread));
+                            if(flow == 0xFFFF || buffer == nullptr) { sanity_check = false; break; }
+                            gbuf_offset_ptr = buffer + oran_srs_get_offset_from_hdr(pkt_thread, flow,
                                                         srs_symbols_x_slot, srs_prb_x_port_x_symbol_cell, prb_size,start_prb,srs_start_sym_cell);
                         }
                         else
@@ -3889,19 +3921,22 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
     
                                 if(srs_enable==ORDER_KERNEL_PUSCH_ONLY) {
                                 buffer = pusch_buffer_cell;
-                                gbuf_offset_ptr = buffer + oran_get_offset_from_hdr(pkt_thread, (uint16_t)get_eaxc_index(pusch_eAxC_map_cell, pusch_eAxC_num_cell,
-                                                                                oran_umsg_get_flowid(pkt_thread)),
+                                flow = get_eaxc_index_or_miss(pusch_eAxC_map_cell, pusch_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread));
+                                if(flow == 0xFFFF || buffer == nullptr) { sanity_check = false; break; }
+                                gbuf_offset_ptr = buffer + oran_get_offset_from_hdr(pkt_thread, flow,
                                                             pusch_symbols_x_slot, pusch_prb_x_port_x_symbol_cell, prb_size, start_prb);                                
                                 } else if(srs_enable==ORDER_KERNEL_SRS_AND_PUSCH) {
                                     buffer = pusch_buffer_cell;
-                                    gbuf_offset_ptr = buffer + oran_get_offset_from_hdr(pkt_thread,
-                                                             (uint16_t)get_eaxc_index(pusch_eAxC_map_cell, pusch_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread)),
+                                    flow = get_eaxc_index_or_miss(pusch_eAxC_map_cell, pusch_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread));
+                                    if(flow == 0xFFFF || buffer == nullptr) { sanity_check = false; break; }
+                                    gbuf_offset_ptr = buffer + oran_get_offset_from_hdr(pkt_thread, flow,
                                                              pusch_symbols_x_slot, pusch_prb_x_port_x_symbol_cell, prb_size, start_prb);
                                     if(combined_srs_active_for_cell &&
                                        ul_oran_srs_symbol_in_window(symbol_id_pkt, srs_start_sym_cell, srs_symbols_x_slot)) {
+                                        const uint16_t srs_flow = get_eaxc_index_or_miss(srs_eAxC_map_cell, srs_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread));
+                                        if(srs_flow == 0xFFFF || srs_buffer_cell == nullptr) { sanity_check = false; break; }
                                         combined_srs_packet = true;
-                                        gbuf_offset_ptr_srs = srs_buffer_cell + oran_srs_get_offset_from_hdr(pkt_thread,
-                                                                    (uint16_t)get_eaxc_index(srs_eAxC_map_cell, srs_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread)),
+                                        gbuf_offset_ptr_srs = srs_buffer_cell + oran_srs_get_offset_from_hdr(pkt_thread, srs_flow,
                                                                     srs_symbols_x_slot, srs_prb_x_port_x_symbol_cell, prb_size, start_prb, srs_start_sym_cell);
 
                                     }
@@ -3917,8 +3952,10 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                                     printf("ERROR invalid section_id %d for Cell %d F%dS%dS%d\n", section_id, cell_idx, frameId_pkt, subframeId_pkt, slotId_pkt);
                                     break;
                                 }
-                                gbuf_offset_ptr = buffer + oran_get_offset_from_hdr(pkt_thread, (uint16_t)get_eaxc_index(prach_eAxC_map_cell, prach_eAxC_num_cell,
-                                                                                oran_umsg_get_flowid(pkt_thread)),
+                                flow = get_eaxc_index_or_miss(prach_eAxC_map_cell, prach_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread));
+                                // No PRACH occasion: the four ST3 pointers are null. Do not write them.
+                                if(flow == 0xFFFF || buffer == nullptr) { sanity_check = false; break; }
+                                gbuf_offset_ptr = buffer + oran_get_offset_from_hdr(pkt_thread, flow,
                                                             prach_symbols_x_slot, prach_prb_x_port_x_symbol_cell, prb_size, start_prb);
     
                                 /* prach_buffer_x_cell is populated based on number of PRACH PDU's, hence the index can be used as "Frequency domain occasion index"
@@ -3945,8 +3982,18 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                             }
                             else
                                 ob = !ul_oran_offset_in_bounds(symbol_id_pkt, start_prb, num_prb, prach_symbols_x_slot, prach_prb_x_port_x_symbol_cell);
+                            // Do not keep the pre-check section size. A failed bounds check used to
+                            // zero num_prb for the copy and still advance section_buf by that size.
                             if(ob)
-                                num_prb = 0;
+                            {
+                                sanity_check = false;
+                                break;
+                            }
+                        }
+                        if(buffer == nullptr || gbuf_offset_ptr == nullptr)
+                        {
+                            sanity_check = false;
+                            break;
                         }
                         if(comp_meth_cell == static_cast<uint8_t>(aerial_fh::UserDataCompressionMethod::BLOCK_FLOATING_POINT))
                         {

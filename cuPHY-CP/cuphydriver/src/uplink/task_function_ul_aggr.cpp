@@ -2616,6 +2616,27 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
 
                         ti.add("Callback PUSCH");
                         slot_map->timings.start_t_ul_pusch_cb[0] = Time::nowNs();
+                        // Order kernel has exited and PUSCH has finished. Zero IQ that
+                        // timed out so the pooled buffer is not reused with the previous
+                        // occupant's samples. ULInputBuffer::cleanup had no caller.
+                        bool cleared_timed_out_iq = false;
+                        for(int ii = first_cell; ii < first_cell + num_cells && ii < slot_map->getNumCells(); ii++)
+                        {
+                            Cell* cell_ptr = slot_map->aggr_cell_list[ii];
+                            if(cell_ptr == nullptr)
+                                continue;
+                            const int dyn = cell_ptr->getPuschDynPrmIndex(slot);
+                            if(dyn < 0 || cell_timeout_list[dyn] == ORDER_KERNEL_EXIT_PRB)
+                                continue;
+                            ULInputBuffer* timed_out = slot_map->aggr_ulbuf_st1[ii];
+                            if(timed_out)
+                            {
+                                timed_out->cleanup(0);
+                                cleared_timed_out_iq = true;
+                            }
+                        }
+                        if(cleared_timed_out_iq)
+                            cuStreamSynchronize(0);
                         pusch->callback(cell_timeout_list,gpu_early_harq_timeout);
                         slot_map->timings.end_t_ul_pusch_cb[0] = Time::nowNs();
 
