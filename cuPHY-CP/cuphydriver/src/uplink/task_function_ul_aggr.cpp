@@ -2919,7 +2919,13 @@ Example output log (last entry for 100K slots):
         // running is the warp MMU fault at that store.
         if(oentity && oentity->checkOrderCPU(false) == 0)
         {
-            const t_ns recycle_deadline = Time::nowNs() + t_ns(20 * NS_X_MS);
+            // A silent RU runs each order kernel for ul_order_timeout_gpu_ns
+            // (4 ms) on one stream. The slot pipeline can already have one
+            // kernel per OrderEntity queued, so the newest finishes after
+            // ORDER_ENTITY_NUM * 4 ms. Returning here without release() leaks
+            // the aggr PUSCH object; eight of those empty the pool and the
+            // 320-slot cap then exits. Wait that queue out, then release.
+            const t_ns recycle_deadline = Time::nowNs() + t_ns((ORDER_ENTITY_NUM * 4 + 8) * NS_X_MS);
             while(oentity->checkOrderCPU(false) == 0 && Time::nowNs() < recycle_deadline) {}
             if(oentity->checkOrderCPU(false) == 0)
             {
