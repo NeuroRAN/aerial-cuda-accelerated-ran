@@ -146,6 +146,33 @@ exit_error:
     return -1;
 }
 
+// The 1 ms launch wait used to goto error_next and EXIT_L1. A late or skipped
+// launch drops this slot: exit 4 on the idle stream when no GPU launch owns it,
+// or the GPU budget when one does. A launch that arrives inside that budget
+// keeps its IQ. error_next stays for real CUDA and FH failures.
+static void note_late_order_launch(PhyDriverCtx* pdctx, OrderEntity* oentity, SlotMapUl* slot_map)
+{
+    PhyPuschAggr* pusch = slot_map->aggr_pusch;
+    uint32_t* sym = (pusch == nullptr) ? nullptr : pusch->getSymOrderSigDoneGpuFlag(0);
+    cudaStream_t idle = pdctx->getOrderSkipStream();
+    const bool cpu_completed = oentity->completeOrderOnCpu(idle, sym);
+    bool launched = false;
+    if(!cpu_completed)
+    {
+        uint32_t budget = pdctx->getUlOrderTimeoutGPU();
+        if(budget == 0)
+            budget = 8000000u;
+        launched = (oentity->waitOrderLaunched(static_cast<int>(budget)) == 0);
+        if(!launched)
+        {
+            NVLOGW_FMT(TAG, "order launch missed Map {}, dropping slot", slot_map->getId());
+            oentity->publishOrderTimeout(idle, sym);
+        }
+    }
+    if(pusch != nullptr && !launched)
+        pusch->setWorkCancelFlag(true);
+}
+
 int task_work_function_ul_aggr_1_pucch_pusch(Worker* worker, void* param, int first_cell, int num_cells, int num_ul_tasks) {
     auto ctx = makeInstrumentationContextUL(param, worker);
     TaskInstrumentation ti(ctx, "UL Task PUCCH and PUSCH", 20);
@@ -288,11 +315,10 @@ int task_work_function_ul_aggr_1_pucch_pusch(Worker* worker, void* param, int fi
     ti.add("Wait for Order Launch");
     if(!oentity->getOrderLaunchedStatus()){
         if(oentity->waitOrderLaunched(1*NS_X_MS))
-        {
-            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: waitOrderLaunched returned error for Map {}",__func__,slot_map->getId());
-            goto error_next;
-        }
+            note_late_order_launch(pdctx, oentity, slot_map);
     }
+    if(oentity->orderCompletedOnCpu() && slot_map->aggr_pusch != nullptr)
+        slot_map->aggr_pusch->setWorkCancelFlag(true);
 
     ti.add("PUSCH Stream Wait");
     if(pusch != nullptr) {
@@ -648,11 +674,10 @@ int task_work_function_ul_aggr_1_pusch(Worker* worker, void* param, int first_ce
             ti.add("Wait for Order Launch");
             if(!oentity->getOrderLaunchedStatus()){
                 if(oentity->waitOrderLaunched(1*NS_X_MS))
-                {
-                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: waitOrderLaunched returned error for Map {}",__func__,slot_map->getId());
-                    goto error_next;
-                }
+                    note_late_order_launch(pdctx, oentity, slot_map);
             }
+            if(oentity->orderCompletedOnCpu() && slot_map->aggr_pusch != nullptr)
+                slot_map->aggr_pusch->setWorkCancelFlag(true);
 
             ti.add("Wait To Start GPU");
             // Wait on Order kernel completion when PUSCH has no subslot work.
@@ -903,11 +928,10 @@ int task_work_function_ul_aggr_1_pucch(Worker* worker, void* param, int first_ce
             ti.add("Wait for Order Launch");
             if(!oentity->getOrderLaunchedStatus()){
                 if(oentity->waitOrderLaunched(1*NS_X_MS))
-                {
-                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: waitOrderLaunched returned error for Map {}",__func__,slot_map->getId());
-                    goto error_next;
-                }
+                    note_late_order_launch(pdctx, oentity, slot_map);
             }
+            if(oentity->orderCompletedOnCpu() && slot_map->aggr_pusch != nullptr)
+                slot_map->aggr_pusch->setWorkCancelFlag(true);
             ti.add("Wait To Start GPU");
             oentity = slot_map->aggr_order_entity;
             pucch->waitToStartGPUEvent(oentity->getRunCompletionEvt(), stream);
@@ -1084,11 +1108,10 @@ int task_work_function_ul_aggr_1_prach(Worker* worker, void* param, int first_ce
             ti.add("Wait for Order Launch");
             if(!oentity->getOrderLaunchedStatus()){
                 if(oentity->waitOrderLaunched(1*NS_X_MS))
-                {
-                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: waitOrderLaunched returned error for Map {}",__func__,slot_map->getId());
-                    goto error_next;
-                }
+                    note_late_order_launch(pdctx, oentity, slot_map);
             }
+            if(oentity->orderCompletedOnCpu() && slot_map->aggr_pusch != nullptr)
+                slot_map->aggr_pusch->setWorkCancelFlag(true);
             ti.add("Wait To Start GPU");
             oentity = slot_map->aggr_order_entity;
             prach->waitToStartGPUEvent(oentity->getRunCompletionEvt(), stream);
@@ -1954,7 +1977,36 @@ int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void* param, int fi
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         oentity     = slot_map->aggr_order_entity;
         slot_map->timings.start_t_ul_order_cuda = Time::nowNs();
-        oentity->runOrder(slot_oran_ind,
+        // One no-packet kernel is enough. A healthy kernel finishes inside
+        // ul_order_timeout_gpu_ns, so this does not skip a live UL slot.
+        // The tracked entity is the oldest one still in flight; its age is
+        // what decides the skip, not the kernel launched on the previous slot.
+        static std::atomic<OrderEntity*> silent_inflight{nullptr};
+        OrderEntity* tracked = silent_inflight.load(std::memory_order_acquire);
+        if(tracked != nullptr && tracked->previousKernelRetired())
+        {
+            silent_inflight.compare_exchange_strong(tracked, nullptr, std::memory_order_acq_rel);
+            tracked = nullptr;
+        }
+        bool skip_silent_order = false;
+        if(tracked != nullptr)
+        {
+            const uint64_t launched_ns = tracked->getOrderLaunchedNs();
+            const uint64_t now_ns = static_cast<uint64_t>(Time::nowNs().count());
+            uint32_t budget_ns = pdctx->getUlOrderTimeoutGPU();
+            if(budget_ns == 0)
+                budget_ns = 8000000u;
+            if(launched_ns != 0 && now_ns - launched_ns >= budget_ns)
+                skip_silent_order = true;
+        }
+        uint32_t* sym_sig = (pusch == nullptr) ? nullptr : pusch->getSymOrderSigDoneGpuFlag(0);
+        if(skip_silent_order)
+        {
+            oentity->completeOrderOnCpu(pdctx->getOrderSkipStream(), sym_sig);
+        }
+        else
+        {
+        int order_rc = oentity->runOrder(slot_oran_ind,
                         numPrbPuschPucch, //FIXME: this should be numPrbPusch + numPrbPucch
                         buf_st_1,
                         buf_pcap_capture,
@@ -1983,6 +2035,11 @@ int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void* param, int fi
                         pusch_prb_symbol_map,
                         num_order_cells_sym_mask_arr,pusch_prb_non_zero,(uint32_t)slot_map->getId()
         );
+        if(order_rc != 0)
+            oentity->completeOrderOnCpu(pdctx->getOrderSkipStream(), sym_sig);
+        else if(tracked == nullptr)
+            silent_inflight.store(oentity, std::memory_order_release);
+        }
         slot_map->timings.end_t_ul_order_cuda = Time::nowNs();
     }
 

@@ -294,18 +294,21 @@ int OrderEntity::reserve(int32_t* cell_idx_list, uint8_t cell_idx_list_size, boo
     mlock.lock();
     if(new_order_entity)
     {
-        if(active == true)
-            ret = -1;
-        else if(waitPreviousOrderKernel() != 0)
+        // active stays true when a previous release found the kernel still
+        // running. Query again instead of treating that as a permanent leak.
+        if(waitPreviousOrderKernel() != 0)
             ret = -1;
         else
         {
             active   = true;
             cell_num=0;
+            cell_order_list_size = 0;
+            std::fill(std::begin(cell_id), std::end(cell_id), 0);
+            launch_state.store(LaunchState::Pending, std::memory_order_relaxed);
             memset(order_kernel_config_params, 0, sizeof(orderKernelConfigParams_t));
             if(pdctx->get_enable_srs()){
                 memset(order_kernel_config_params_srs, 0, sizeof(orderKernelConfigParamsSrs_t));
-            }            
+            }
         }
     }
     mlock.unlock();
@@ -383,33 +386,25 @@ int OrderEntity::waitPreviousOrderKernel()
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
     pdctx->setUlCtx();
 
-    const t_ns deadline = Time::nowNs() + t_ns(20000000);
-    auto query_until = [&](cudaEvent_t ev, const char* which) -> int {
-        CUresult st = CUDA_ERROR_NOT_READY;
-        while(Time::nowNs() < deadline)
+    auto query_once = [&](cudaEvent_t ev, const char* which) -> int {
+        const CUresult st = cuEventQuery(ev);
+        if(st == CUDA_SUCCESS)
+            return 0;
+        if(st != CUDA_ERROR_NOT_READY)
         {
-            st = cuEventQuery(ev);
-            if(st == CUDA_SUCCESS)
-                return 0;
-            if(st != CUDA_ERROR_NOT_READY)
-            {
-                const char* name = nullptr;
-                cuGetErrorName(st, &name);
-                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                           "ORDER {} previous {} order kernel query failed ({})",
-                           getId(), which, name ? name : "?");
-                return -1;
-            }
+            const char* name = nullptr;
+            cuGetErrorName(st, &name);
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                       "ORDER {} previous {} order kernel query failed ({})",
+                       getId(), which, name ? name : "?");
         }
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                   "ORDER {} previous {} order kernel still running after 20 ms; not reusing",
-                   getId(), which);
+        // NOT_READY: caller retries at the next checkout. Do not clear the flag.
         return -1;
     };
 
-    if(order_launched && query_until(end_order, "UL") != 0)
+    if(order_launched && query_once(end_order, "UL") != 0)
         return -1;
-    if(order_launched_srs && query_until(end_order_srs, "SRS") != 0)
+    if(order_launched_srs && query_once(end_order_srs, "SRS") != 0)
         return -1;
 
     if(order_launched)
@@ -417,6 +412,76 @@ int OrderEntity::waitPreviousOrderKernel()
     if(order_launched_srs)
         setOrderLaunchedStatusSrs(false);
     return 0;
+}
+
+void OrderEntity::publishOrderTimeout(cudaStream_t idle_stream, uint32_t* sym_ord_done_sig)
+{
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    pdctx->setUlCtx();
+
+    for(int cell = 0; cell < cell_num; ++cell)
+    {
+        ACCESS_ONCE(*((uint32_t*)order_kernel_exit_cond_gdr[cell]->addrh())) = ORDER_KERNEL_EXIT_TIMEOUT_NO_PKT;
+    }
+    if(sym_ord_done_sig != nullptr && idle_stream != nullptr)
+    {
+        for(int sym = 0; sym < ORAN_PUSCH_SYMBOLS_X_SLOT; ++sym)
+        {
+            const CUresult st = cuStreamWriteValue32(
+                idle_stream,
+                reinterpret_cast<CUdeviceptr>(sym_ord_done_sig + sym),
+                static_cast<cuuint32_t>(SYM_RX_TIMEOUT),
+                0);
+            if(st != CUDA_SUCCESS)
+            {
+                const char* name = nullptr;
+                cuGetErrorName(st, &name);
+                NVLOGW_FMT(TAG, "ORDER {} idle-stream symbol write failed ({})", getId(), name ? name : "?");
+                break;
+            }
+        }
+    }
+    if(start_cuphy_cpu_h)
+        ACCESS_ONCE(*((uint32_t*)start_cuphy_cpu_h->addr())) = 1;
+    if(idle_stream != nullptr)
+    {
+        const CUresult st = cuEventRecord(end_order, idle_stream);
+        if(st != CUDA_SUCCESS)
+        {
+            const char* name = nullptr;
+            cuGetErrorName(st, &name);
+            NVLOGW_FMT(TAG, "ORDER {} idle-stream end_order record failed ({})", getId(), name ? name : "?");
+        }
+    }
+    setOrderLaunchedStatus(true);
+}
+
+bool OrderEntity::completeOrderOnCpu(cudaStream_t idle_stream, uint32_t* sym_ord_done_sig)
+{
+    LaunchState expected = LaunchState::Pending;
+    if(!launch_state.compare_exchange_strong(expected, LaunchState::Cpu, std::memory_order_acq_rel))
+        return false;
+    publishOrderTimeout(idle_stream, sym_ord_done_sig);
+    return true;
+}
+
+bool OrderEntity::orderCompletedOnCpu() const
+{
+    return launch_state.load(std::memory_order_acquire) == LaunchState::Cpu;
+}
+
+bool OrderEntity::previousKernelRetired()
+{
+    if(!order_launched)
+        return true;
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    pdctx->setUlCtx();
+    return cuEventQuery(end_order) != CUDA_ERROR_NOT_READY;
+}
+
+uint64_t OrderEntity::getOrderLaunchedNs() const
+{
+    return order_launched_tsc_ns.load(std::memory_order_relaxed);
 }
 
 void OrderEntity::release()
@@ -541,6 +606,28 @@ int OrderEntity::runOrder(
     struct rx_order_t * rx_order_item;
     cudaStream_t first_strm;
     pdctx->setUlCtx();
+
+    // CPU completion of this slot (exit 4) wins the CAS first and runOrder must
+    // not memset or launch under it. On any early return the claim is dropped
+    // so the caller can publish the timeout. commit() runs only after the
+    // kernel is queued and end_order is about to be recorded.
+    struct LaunchClaim {
+        std::atomic<LaunchState>* state;
+        bool held;
+        explicit LaunchClaim(std::atomic<LaunchState>* s) : state(s), held(false)
+        {
+            LaunchState expected = LaunchState::Pending;
+            held = state->compare_exchange_strong(expected, LaunchState::Gpu, std::memory_order_acq_rel);
+        }
+        ~LaunchClaim()
+        {
+            if(held)
+                state->store(LaunchState::Pending, std::memory_order_release);
+        }
+        void commit() { held = false; }
+    } launch_claim(&launch_state);
+    if(!launch_claim.held)
+        return EBUSY;
     uint8_t num_order_cells_srs =0;
     uint8_t num_order_cells_nonSrsUl =0;
     uint8_t cell_count =0;
@@ -975,7 +1062,8 @@ int OrderEntity::runOrder(
         // gkf.kernel_write was resolved under ulMpsCtx
         // first_strm must be created under ulMpsCtx to ensure  context match is safe.
         const auto& gkf = pdctx->getGenericKernelFunctions();
-        launch_kernel_write(gkf.kernel_write, first_strm, (uint32_t*)start_cuphy_srs_cpu_h->addr(), 1);     
+        launch_kernel_write(gkf.kernel_write, first_strm, (uint32_t*)start_cuphy_srs_cpu_h->addr(), 1);
+        launch_claim.commit();
         setOrderLaunchedStatusSrs(true);                       
     }
     
@@ -1593,6 +1681,7 @@ int OrderEntity::runOrder(
         // first_strm must be created under ulMpsCtx to ensure  context match is safe.
         const auto& gkf = pdctx->getGenericKernelFunctions();
         launch_kernel_write(gkf.kernel_write, first_strm, (uint32_t*)start_cuphy_cpu_h->addr(), 1);
+        launch_claim.commit();
         setOrderLaunchedStatus(true);
 	if (pdctx->get_ru_type_for_srs_proc() == SINGLE_SECT_MODE) {
             setOrderLaunchedStatusSrs(true);

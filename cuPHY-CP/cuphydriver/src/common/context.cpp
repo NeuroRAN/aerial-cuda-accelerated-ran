@@ -955,6 +955,8 @@ void PhyDriverCtx::init_gpu_resources(const context_config& ctx_cfg)
         ulMpsCtx->setCtx();
         CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&stream_order_srs_pd, CU_STREAM_NON_BLOCKING, -5));
         CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&stream_order_pd, CU_STREAM_NON_BLOCKING, -5));
+        // Not the order stream: a CPU-completed slot must not queue behind a 4 ms kernel.
+        CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&order_skip_stream, CU_STREAM_NON_BLOCKING, -5));
 
         // Prime device printf allocation in the UL order context before traffic.
         launch_order_kernel_printf_warmup(order_kerns_.order_kernel_printf_warmup, stream_order_pd);
@@ -1524,6 +1526,7 @@ PhyDriverCtx::~PhyDriverCtx()
 
         try {
             CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(stream_order_pd));
+            CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(order_skip_stream));
             if(this->enable_srs)
             {
                 CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(aggr_stream_srs));
@@ -2501,6 +2504,11 @@ int PhyDriverCtx::getGpuNum()
 cudaStream_t PhyDriverCtx::getUlOrderStreamPd()
 {
     return stream_order_pd;
+}
+
+cudaStream_t PhyDriverCtx::getOrderSkipStream()
+{
+    return order_skip_stream;
 }
 
 cudaStream_t PhyDriverCtx::getUlOrderStreamSrsPd()

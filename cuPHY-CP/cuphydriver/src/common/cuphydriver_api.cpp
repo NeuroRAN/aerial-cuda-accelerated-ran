@@ -2401,6 +2401,14 @@ cleanup_err:
         }
         if(slot_map_ul!=nullptr)
         {
+            // An order-entity miss during a silent RU is a dropped slot. L2
+            // already handles the -2. It must not enter L1_RECOVERY, or the
+            // 320-slot cap exits the process. Aggr-object and buffer misses still count.
+            if(!isOKobjAvail && isAggrObjAvail && isUlDlBufAvail)
+            {
+                NVLOGD_FMT(TAG, "[UL] no order entity, skipping slot");
+                return -2;
+            }
             errorInfoUl->nonAvailCount++;
             if(errorInfoUl->prevSlotNonAvail){
                 if(errorInfoUl->nonAvailCount>pdctx->getAggr_obj_non_avail_th()) //Greater than Yaml configured threshold, Declare fatal error and exit
