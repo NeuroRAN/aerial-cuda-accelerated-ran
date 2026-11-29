@@ -1977,10 +1977,8 @@ int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void* param, int fi
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         oentity     = slot_map->aggr_order_entity;
         slot_map->timings.start_t_ul_order_cuda = Time::nowNs();
-        // One no-packet kernel is enough. A healthy kernel finishes inside
-        // ul_order_timeout_gpu_ns, so this does not skip a live UL slot.
-        // The tracked entity is the oldest one still in flight; its age is
-        // what decides the skip, not the kernel launched on the previous slot.
+        // One no-packet kernel is enough. The tracked entity is the oldest
+        // launch still in flight; its age decides the skip.
         static std::atomic<OrderEntity*> silent_inflight{nullptr};
         OrderEntity* tracked = silent_inflight.load(std::memory_order_acquire);
         if(tracked != nullptr && tracked->previousKernelRetired())
@@ -1991,12 +1989,13 @@ int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void* param, int fi
         bool skip_silent_order = false;
         if(tracked != nullptr)
         {
+            // Healthy kernels return inside a slot, so a 1 ms overlap still
+            // launches. A kernel still running after that is the no-packet
+            // case: another launch would hold an aggr PUSCH object until
+            // AGGR 3, and that pool is what enters L1_RECOVERY.
             const uint64_t launched_ns = tracked->getOrderLaunchedNs();
             const uint64_t now_ns = static_cast<uint64_t>(Time::nowNs().count());
-            uint32_t budget_ns = pdctx->getUlOrderTimeoutGPU();
-            if(budget_ns == 0)
-                budget_ns = 8000000u;
-            if(launched_ns != 0 && now_ns - launched_ns >= budget_ns)
+            if(launched_ns != 0 && now_ns - launched_ns >= static_cast<uint64_t>(NS_X_MS))
                 skip_silent_order = true;
         }
         uint32_t* sym_sig = (pusch == nullptr) ? nullptr : pusch->getSymOrderSigDoneGpuFlag(0);
