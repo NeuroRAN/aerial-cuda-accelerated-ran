@@ -296,6 +296,8 @@ int OrderEntity::reserve(int32_t* cell_idx_list, uint8_t cell_idx_list_size, boo
     {
         if(active == true)
             ret = -1;
+        else if(waitPreviousOrderKernel() != 0)
+            ret = -1;
         else
         {
             active   = true;
@@ -373,8 +375,57 @@ int OrderEntity::reserve(int32_t* cell_idx_list, uint8_t cell_idx_list_size, boo
     return ret;
 }
 
+int OrderEntity::waitPreviousOrderKernel()
+{
+    if(!order_launched && !order_launched_srs)
+        return 0;
+
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    pdctx->setUlCtx();
+
+    const t_ns deadline = Time::nowNs() + t_ns(20000000);
+    auto query_until = [&](cudaEvent_t ev, const char* which) -> int {
+        CUresult st = CUDA_ERROR_NOT_READY;
+        while(Time::nowNs() < deadline)
+        {
+            st = cuEventQuery(ev);
+            if(st == CUDA_SUCCESS)
+                return 0;
+            if(st != CUDA_ERROR_NOT_READY)
+            {
+                const char* name = nullptr;
+                cuGetErrorName(st, &name);
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                           "ORDER {} previous {} order kernel query failed ({})",
+                           getId(), which, name ? name : "?");
+                return -1;
+            }
+        }
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "ORDER {} previous {} order kernel still running after 20 ms; not reusing",
+                   getId(), which);
+        return -1;
+    };
+
+    if(order_launched && query_until(end_order, "UL") != 0)
+        return -1;
+    if(order_launched_srs && query_until(end_order_srs, "SRS") != 0)
+        return -1;
+
+    if(order_launched)
+        setOrderLaunchedStatus(false);
+    if(order_launched_srs)
+        setOrderLaunchedStatusSrs(false);
+    return 0;
+}
+
 void OrderEntity::release()
 {
+    // A timed-out wait leaves the launch flag set. Releasing would let the
+    // next reserve/runOrder memset the pinned config under that kernel.
+    if(waitPreviousOrderKernel() != 0)
+        return;
+
     mlock.lock();
 
     active  = false;
@@ -389,6 +440,12 @@ void OrderEntity::release()
 }
 
 void OrderEntity::cleanup() {
+    // Host stores below alias start_cuphy_gdr and exit_cond. The epilogue
+    // still stores through them until end_order retires. On expiry leave
+    // the words alone; release() then also refuses.
+    if(waitPreviousOrderKernel() != 0)
+        return;
+
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
     int cell_idx;
 
@@ -502,6 +559,8 @@ int OrderEntity::runOrder(
 
     if(srsCellMask)
     {
+        if(waitPreviousOrderKernel() != 0)
+            return EBUSY;
         memset(order_kernel_config_params_srs, 0, sizeof(orderKernelConfigParamsSrs_t));
         
         ACCESS_ONCE(*((int*)order_barrier_flag->addrh())) = 0;
@@ -1150,6 +1209,8 @@ int OrderEntity::runOrder(
             NVLOGI_FMT(TAG,"fh_buf_slot_idx:{} frameId:{} subframeId:{} slotId:{}",fh_buf_slot_idx,oran_ind.oframe_id_,oran_ind.osfid_,oran_ind.oslotid_);
             bool srsForRuTypeAllSym= false;
 
+            if(waitPreviousOrderKernel() != 0)
+                return EBUSY;
             memset(order_kernel_config_params, 0, sizeof(orderKernelConfigParams_t));
             
             ACCESS_ONCE(*((int*)order_barrier_flag->addrh())) = 0;

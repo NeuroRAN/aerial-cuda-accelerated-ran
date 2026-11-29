@@ -339,6 +339,16 @@ public:
      * reconfiguration.
      */
     void                cleanup();
+
+    /**
+     * @brief Wait until the previous order kernel's end_order event retires.
+     *
+     * cleanup() and runOrder() write the flag words and the pinned config
+     * the kernel still reads. Returns 0 if nothing is in flight or the event
+     * retires within 20 ms. Returns -1 on expiry and does not clear the
+     * launch flag, so the caller must not reuse or release the entity.
+     */
+    int                 waitPreviousOrderKernel();
     
     /**
      * @brief Flush GPU memory to prepare for next slot
