@@ -3827,7 +3827,14 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                 const uint8_t seq_id_pkt = oran_get_sequence_id(pkt_thread);
                 const uint32_t ecpri_hdr_overhead = ORAN_ETH_HDR_SIZE + sizeof(oran_ecpri_hdr);
                 const uint16_t ecpri_payload_cap = static_cast<uint16_t>(max_pkt_size > ecpri_hdr_overhead ? max_pkt_size - ecpri_hdr_overhead : 0);
-                const uint16_t ecpri_payload_length = min(oran_umsg_get_ecpri_payload(pkt_thread), ecpri_payload_cap);
+                const uint16_t claimed_ecpri = oran_umsg_get_ecpri_payload(pkt_thread);
+                // ru_type 1 puts a short eCPRI length on a valid packet (the old
+                // SINGLE_SECT_MODE workaround). Using that short claim as the walk
+                // limit drops the IQ without a fault. Bound ru_type 1 by the mbuf.
+                // Other RU types keep the claimed length, still capped to the mbuf.
+                const uint16_t ecpri_payload_length = (ru_type_cell == SINGLE_SECT_MODE)
+                    ? ecpri_payload_cap
+                    : min(claimed_ecpri, ecpri_payload_cap);
                 int32_t full_slot_diff = calculate_slot_difference(frameId, frameId_pkt, subframeId, subframeId_pkt, slotId, slotId_pkt);
 
                 if ( full_slot_diff > 0 ) //Only keep packets that are in the future slots
