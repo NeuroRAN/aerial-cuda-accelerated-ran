@@ -2303,7 +2303,24 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
     uint8_t isWaitFullSlotComplete=0;
 
     t_ns timeout_thresh_t(10*NS_X_MS); //10ms wait on the UL cuPHY pipelines
-    t_ns order_wait_thresh_t(2*NS_X_MS); //1ms wait on the order kernel
+    // The order kernel keeps writing until its no-packet timer
+    // (ul_order_timeout_gpu_ns) and, after the first packet, an additional
+    // first-packet timer (half of that, set in PhyDriverCtx). A hard-coded
+    // 2 ms CPU wait called setWorkCancelFlag while that kernel was still
+    // running (CUDA 700 on the next cuEventQuery). Wait until the kernel
+    // must have stopped, plus 1 ms. gpu_init_comms_via_cpu may only raise it.
+    const uint64_t order_may_write_ns =
+        static_cast<uint64_t>(pdctx->getUlOrderTimeoutGPU()) +
+        static_cast<uint64_t>(pdctx->getUlOrderTimeoutFirstPktGPU());
+    uint64_t order_wait_ns = std::max<uint64_t>(2ULL * NS_X_MS, order_may_write_ns + NS_X_MS);
+    if(pdctx->get_enable_srs())
+    {
+        const uint64_t srs_may_write_ns =
+            static_cast<uint64_t>(pdctx->getUlOrderTimeoutGPUSrs()) +
+            static_cast<uint64_t>(pdctx->getUlOrderTimeoutFirstPktGPUSrs());
+        order_wait_ns = std::max(order_wait_ns, srs_may_write_ns + NS_X_MS);
+    }
+    t_ns order_wait_thresh_t(order_wait_ns);
     t_ns start_t;
     int                                                                          printed  = 0;
     t_ms                                                                         thresholdms_t(1);
@@ -2413,9 +2430,20 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
     }
 
 
-    if(pdctx->gpuCommEnabledViaCpu())
+    if(pdctx->gpuCommEnabledViaCpu() && order_wait_thresh_t < t_ns(6*NS_X_MS))
     {
         order_wait_thresh_t = t_ns(6*NS_X_MS);
+    }
+    {
+        static bool logged_order_wait = false;
+        if(!logged_order_wait)
+        {
+            logged_order_wait = true;
+            NVLOGC_FMT(TAG, "AGGR3 order-kernel CPU wait {} ns (gpu timeout {} ns, first-pkt {} ns)",
+                       order_wait_thresh_t.count(),
+                       pdctx->getUlOrderTimeoutGPU(),
+                       pdctx->getUlOrderTimeoutFirstPktGPU());
+        }
     }
     
     if(!en_orderKernel_tb)
