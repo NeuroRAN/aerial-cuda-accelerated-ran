@@ -2933,7 +2933,7 @@ Example output log (last entry for 100K slots):
                 // release() on the order entity query end_order and, while that
                 // event is not ready, skip the host stores, the entity memset,
                 // and active=false. Do not enter recovery for this wait.
-                NVLOGW_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                NVLOGW_FMT(TAG,
                            "SFN {}.{} Slot Map {} order kernel still running after {} ms; releasing UL objects, order entity waits for end_order",
                            sfn, slot, slot_map->getId(), (ORDER_ENTITY_NUM * 4 + 8));
             }
