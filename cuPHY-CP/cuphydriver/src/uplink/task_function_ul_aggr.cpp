@@ -2877,10 +2877,9 @@ Example output log (last entry for 100K slots):
                         +pusch_waiter.getState(), +pucch_waiter.getState(), +prach_waiter.getState(), +srs_waiter.getState());
                 log_once = true;
             }
-            /* Do not exit the while(still_waiting) loop. Need to keep spinning here to avoid freeing the slot map and other resources within the slot map while L1 is in recovery.
-            If this while loop does not exit before the L1 recovery ends, then L1_Recovery will trigger a EXIT_L1
-            If while loop exits during the L1 recovery, then the GPU process would have completed and the slotmap is correctly freed.*/
-            ENTER_L1_RECOVERY();
+            /* Do not exit the while(still_waiting) loop. A silent order kernel is still
+            inside ul_order_timeout_gpu_ns, and freeing this slot map under it is the
+            warp store. Entering recovery here starts the 320-slot cap, so do not. */
         }
         //std::this_thread::sleep_for(std::chrono::microseconds(20); //FIXME could consider adding a delay here to avoid doing back to back event queries for large durations (e.g., even 1ms)
     } while(still_waiting);
@@ -2929,11 +2928,14 @@ Example output log (last entry for 100K slots):
             while(oentity->checkOrderCPU(false) == 0 && Time::nowNs() < recycle_deadline) {}
             if(oentity->checkOrderCPU(false) == 0)
             {
-                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                           "SFN {}.{} Slot Map {} order kernel still running; not releasing",
-                           sfn, slot, slot_map->getId());
-                ENTER_L1_RECOVERY();
-                return 0;
+                // The CPU flag is still clear. Fall through to SlotMapUl::release,
+                // which frees PUSCH and the other UL objects. cleanup() and
+                // release() on the order entity query end_order and, while that
+                // event is not ready, skip the host stores, the entity memset,
+                // and active=false. Do not enter recovery for this wait.
+                NVLOGW_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                           "SFN {}.{} Slot Map {} order kernel still running after {} ms; releasing UL objects, order entity waits for end_order",
+                           sfn, slot, slot_map->getId(), (ORDER_ENTITY_NUM * 4 + 8));
             }
         }
 

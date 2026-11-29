@@ -2403,10 +2403,18 @@ cleanup_err:
         {
             // An order-entity miss during a silent RU is a dropped slot. L2
             // already handles the -2. It must not enter L1_RECOVERY, or the
-            // 320-slot cap exits the process. Aggr-object and buffer misses still count.
+            // 320-slot cap exits the process. Buffer misses still count.
             if(!isOKobjAvail && isAggrObjAvail && isUlDlBufAvail)
             {
                 NVLOGD_FMT(TAG, "[UL] no order entity, skipping slot");
+                return -2;
+            }
+            // PUSCH objects held by that same silent queue. 314c29d exempted
+            // only the order entity. A PUSCH miss with the UL buffers present
+            // is the same outage, so do not count it either.
+            if(!isAggrObjAvail && isUlDlBufAvail)
+            {
+                NVLOGD_FMT(TAG, "[UL] no aggr PUSCH, skipping slot");
                 return -2;
             }
             errorInfoUl->nonAvailCount++;
