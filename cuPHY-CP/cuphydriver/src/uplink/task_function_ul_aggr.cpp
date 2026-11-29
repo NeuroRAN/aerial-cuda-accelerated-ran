@@ -2303,12 +2303,11 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
     uint8_t isWaitFullSlotComplete=0;
 
     t_ns timeout_thresh_t(10*NS_X_MS); //10ms wait on the UL cuPHY pipelines
-    // The order kernel keeps writing until its no-packet timer
-    // (ul_order_timeout_gpu_ns) and, after the first packet, an additional
-    // first-packet timer (half of that, set in PhyDriverCtx). A hard-coded
-    // 2 ms CPU wait called setWorkCancelFlag while that kernel was still
-    // running (CUDA 700 on the next cuEventQuery). Wait until the kernel
-    // must have stopped, plus 1 ms. gpu_init_comms_via_cpu may only raise it.
+    // Log threshold only. The order kernel's absolute deadline is
+    // ul_order_timeout_gpu_ns from kernel entry, and this wait must not call
+    // setWorkCancelFlag: that byte is read by a PUSCH graph that is already
+    // running. Cancel happens after checkOrderCPU, once the kernel has returned.
+    // gpu_init_comms_via_cpu may only raise the log threshold.
     const uint64_t order_may_write_ns =
         static_cast<uint64_t>(pdctx->getUlOrderTimeoutGPU()) +
         static_cast<uint64_t>(pdctx->getUlOrderTimeoutFirstPktGPU());
@@ -2551,6 +2550,10 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
                             }
                         }
                     }
+                    // Order kernel and its write kernel have retired. Zero timed-out
+                    // IQ on the order stream so the memset cannot overlap that kernel.
+                    if(oentity->getOrderExitCondition(ii) != ORDER_KERNEL_EXIT_PRB && ulbuf_st1)
+                        ulbuf_st1->cleanup(pdctx->getUlOrderStreamPd());
                 }
             }
         }
@@ -2616,27 +2619,6 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
 
                         ti.add("Callback PUSCH");
                         slot_map->timings.start_t_ul_pusch_cb[0] = Time::nowNs();
-                        // Order kernel has exited and PUSCH has finished. Zero IQ that
-                        // timed out so the pooled buffer is not reused with the previous
-                        // occupant's samples. ULInputBuffer::cleanup had no caller.
-                        bool cleared_timed_out_iq = false;
-                        for(int ii = first_cell; ii < first_cell + num_cells && ii < slot_map->getNumCells(); ii++)
-                        {
-                            Cell* cell_ptr = slot_map->aggr_cell_list[ii];
-                            if(cell_ptr == nullptr)
-                                continue;
-                            const int dyn = cell_ptr->getPuschDynPrmIndex(slot);
-                            if(dyn < 0 || cell_timeout_list[dyn] == ORDER_KERNEL_EXIT_PRB)
-                                continue;
-                            ULInputBuffer* timed_out = slot_map->aggr_ulbuf_st1[ii];
-                            if(timed_out)
-                            {
-                                timed_out->cleanup(0);
-                                cleared_timed_out_iq = true;
-                            }
-                        }
-                        if(cleared_timed_out_iq)
-                            cuStreamSynchronize(0);
                         pusch->callback(cell_timeout_list,gpu_early_harq_timeout);
                         slot_map->timings.end_t_ul_pusch_cb[0] = Time::nowNs();
 
@@ -2769,16 +2751,13 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
                     order_waiter.getState(), order_waiter_srs.getState(),
                     pusch_waiter.getState(),pucch_waiter.getState(),prach_waiter.getState(),srs_waiter.getState(),ulbfw_waiter.getState()); */
         
-        //Attempt pusch pipeline termination if order kernel is still waiting more than 2ms from the start of the task 3 
-        //And if early work termination is enabled.
+        // The order kernel is still in this launch. Do not set the PUSCH cancel
+        // byte here; that graph is already running, and the first cell to time
+        // out must not make it consume the other cells' IQ. Cancel only after
+        // checkOrderCPU reports the kernel has returned.
         if((order_waiter.stillWaiting())&&(Time::nowNs() - start_t > order_wait_thresh_t) && pusch)
         {
             bool terminate_pusch = false;
-            if(pusch->getSetupStatus() == CH_SETUP_DONE_NO_ERROR && pusch->getRunStatus() == CH_RUN_DONE_NO_ERROR)
-            {
-                terminate_pusch = true;
-                pusch->setWorkCancelFlag();
-            }
 
             // Print ERR log only when PUSCH timeout state changes or when terminating state changes
             if (pusch_reorder_kernel_timeout_state != true || pusch_terminating_state != terminate_pusch)
@@ -2875,6 +2854,24 @@ Example output log (last entry for 100K slots):
             {
                 NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Calling ul_tx_error_fn {}\n",__LINE__);
                 ul_cb.ul_tx_error_fn(ul_cb.ul_tx_error_fn_context, slot_map->getSlot3GPP(),SCF_FAPI_ERROR_INDICATION,SCF_ERROR_CODE_L1_UL_CPU_TASK_ERROR,cell_idx_list,cell_count,false);
+            }
+        }
+
+        // cleanup() writes ORDER_KERNEL_RUNNING back over exit_cond and the next
+        // runOrder() memsets the pinned start_cuphy_d array. The order kernel
+        // reloads that pointer in its epilogue; releasing while it is still
+        // running is the warp MMU fault at that store.
+        if(oentity && oentity->checkOrderCPU(false) == 0)
+        {
+            const t_ns recycle_deadline = Time::nowNs() + t_ns(20 * NS_X_MS);
+            while(oentity->checkOrderCPU(false) == 0 && Time::nowNs() < recycle_deadline) {}
+            if(oentity->checkOrderCPU(false) == 0)
+            {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                           "SFN {}.{} Slot Map {} order kernel still running; not releasing",
+                           sfn, slot, slot_map->getId());
+                ENTER_L1_RECOVERY();
+                return 0;
             }
         }
 

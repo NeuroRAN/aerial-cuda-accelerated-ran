@@ -3342,6 +3342,28 @@ struct order_kernel_pkt_tracing_info {
     uint64_t** next_slot_rx_packets_ts;
 };
 
+// One CTA's timeout used to store SYM_RX_TIMEOUT on every symbol immediately.
+// PUSCH is already spinning on that array, so the store let it read every cell's
+// IQ while the other CTAs of the launch were still writing. Publish this cell's
+// bit only; SYM_RX_TIMEOUT is stored once the mask matches, same as SYM_RX_DONE.
+__device__ __forceinline__ void signal_order_cell_timeout(
+    uint32_t* sym_ord_done_mask_arr,
+    uint32_t* sym_ord_done_sig_arr,
+    const uint32_t* num_order_cells_sym_mask_arr,
+    uint32_t cell_idx_mask)
+{
+    for(uint32_t idx = 0; idx < ORAN_PUSCH_SYMBOLS_X_SLOT; idx++)
+    {
+        const uint32_t expect = num_order_cells_sym_mask_arr[idx];
+        if((expect & cell_idx_mask) == 0)
+            continue;
+        atomicOr(&sym_ord_done_mask_arr[idx], cell_idx_mask);
+        if(DOCA_GPUNETIO_VOLATILE(sym_ord_done_mask_arr[idx]) == expect &&
+           DOCA_GPUNETIO_VOLATILE(sym_ord_done_sig_arr[idx]) == (uint32_t)SYM_RX_NOT_DONE)
+            DOCA_GPUNETIO_VOLATILE(sym_ord_done_sig_arr[idx]) = (uint32_t)SYM_RX_TIMEOUT;
+    }
+}
+
 // Define launch bounds to support 2 CTAs per SM, even though we typically allocate one SM
 // per CTA. This is intended to minimize the possibility of the order kernel being SM-starved.
 // We would typically prefer to run two CTAs on a single SM rather than delay the launch of
@@ -3451,8 +3473,14 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
 {
     int cell_idx = blockIdx.x;
     uint32_t cell_idx_mask = (0x1<<cell_idx);
+    // Capture the done-flag pointer now. runOrder() memsets this pinned array
+    // on the next use of the entity; reloading it in the epilogue observed NULL
+    // (warp MMU fault, store of 1 to address 0).
+    uint32_t* start_cuphy_d_cell = *(start_cuphy_d + cell_idx);
 
     const unsigned long long kernel_start = __globaltimer();
+    // Absolute cap from kernel entry. A later recv must not move it.
+    const unsigned long long kernel_deadline = kernel_start + static_cast<unsigned long long>(timeout_no_pkt_ns);
     int prb_x_slot;
     // Restart from last semaphore item
     int sem_idx_rx = (int)(*(*(last_sem_idx_rx_h+cell_idx)));
@@ -3877,6 +3905,11 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                     const uint16_t startPRB_offset_idx_3 = 0;
                     while(current_length < ecpri_payload_length)
                     {
+                        if(laneId == 0 && __globaltimer() >= kernel_deadline)
+                            atomicCAS(exit_cond_d_cell, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_TIMEOUT_NO_PKT);
+                        // Only the absolute deadline. An EXIT_PRB cell still finishes this packet.
+                        if(DOCA_GPUNETIO_VOLATILE(*exit_cond_d_cell) == ORDER_KERNEL_EXIT_TIMEOUT_NO_PKT)
+                            break;
                         if(current_length + ORAN_IQ_UNCOMPRESSED_SECTION_OVERHEAD >= ecpri_payload_length)
                         {
                             // Leftover bytes shorter than a section header. Stop the walk.
@@ -4142,7 +4175,13 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
         }
         if (tid == 0) {
             const unsigned long long current_time = __globaltimer();
-            if (first_packet_received && ((current_time - first_packet_received_time) > timeout_first_pkt_ns)) {
+            if (current_time >= kernel_deadline) {
+                if constexpr (srs_enable != ORDER_KERNEL_SRS_ENABLE) {
+                    if(pusch_prb_non_zero)
+                        signal_order_cell_timeout(sym_ord_done_mask_arr, sym_ord_done_sig_arr, num_order_cells_sym_mask_arr, cell_idx_mask);
+                }
+                atomicCAS(exit_cond_d_cell, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_TIMEOUT_NO_PKT);
+            } else if (first_packet_received && ((current_time - first_packet_received_time) > timeout_first_pkt_ns)) {
                 if constexpr (srs_enable==ORDER_KERNEL_SRS_ENABLE) {
                     if(timeout_log_enable){
                         if((current_time-DOCA_GPUNETIO_VOLATILE(*order_kernel_last_timeout_error_time_cell))>timeout_log_interval_ns){
@@ -4173,12 +4212,7 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                         }
                     }
                     if(pusch_prb_non_zero)
-                    {
-                        for(uint32_t idx=0;idx<ORAN_PUSCH_SYMBOLS_X_SLOT;idx++)
-                        {
-                            DOCA_GPUNETIO_VOLATILE(sym_ord_done_sig_arr[idx])=(uint32_t)SYM_RX_TIMEOUT;
-                        }
-                    }
+                        signal_order_cell_timeout(sym_ord_done_mask_arr, sym_ord_done_sig_arr, num_order_cells_sym_mask_arr, cell_idx_mask);
                 }
                 atomicCAS(exit_cond_d_cell, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT);
             } else if ((!first_packet_received) && ((current_time - kernel_start) > timeout_no_pkt_ns)) {
@@ -4212,12 +4246,7 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                         }
                     }
                     if(pusch_prb_non_zero)
-                    {
-                        for(uint32_t idx=0;idx<ORAN_PUSCH_SYMBOLS_X_SLOT;idx++)
-                        {
-                            DOCA_GPUNETIO_VOLATILE(sym_ord_done_sig_arr[idx])=(uint32_t)SYM_RX_TIMEOUT;
-                        }
-                    }
+                        signal_order_cell_timeout(sym_ord_done_mask_arr, sym_ord_done_sig_arr, num_order_cells_sym_mask_arr, cell_idx_mask);
                 }
                 atomicCAS(exit_cond_d_cell, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_TIMEOUT_NO_PKT);
             }
@@ -4232,7 +4261,14 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
         __syncthreads();
 
         {
-            doca_error_t ret = doca_gpu_dev_eth_rxq_recv<DOCA_GPUNETIO_ETH_EXEC_SCOPE_BLOCK,DOCA_GPUNETIO_ETH_MCST_DISABLED,DOCA_GPUNETIO_ETH_NIC_HANDLER_AUTO,DOCA_GPUNETIO_ETH_RX_ATTR_NONE>(doca_rxq_cell,max_rx_pkts_,rx_pkts_timeout_ns,&rx_buf_idx,&rx_pkt_num,nullptr);
+            __shared__ uint32_t recv_timeout_ns;
+            if(tid == 0) {
+                const unsigned long long now = __globaltimer();
+                recv_timeout_ns = (now >= kernel_deadline) ? 0u
+                    : static_cast<uint32_t>(min(static_cast<unsigned long long>(rx_pkts_timeout_ns), kernel_deadline - now));
+            }
+            __syncthreads();
+            doca_error_t ret = doca_gpu_dev_eth_rxq_recv<DOCA_GPUNETIO_ETH_EXEC_SCOPE_BLOCK,DOCA_GPUNETIO_ETH_MCST_DISABLED,DOCA_GPUNETIO_ETH_NIC_HANDLER_AUTO,DOCA_GPUNETIO_ETH_RX_ATTR_NONE>(doca_rxq_cell,max_rx_pkts_,recv_timeout_ns,&rx_buf_idx,&rx_pkt_num,nullptr);
             /* If any thread returns receive error, the whole execution stops */
             if (ret != DOCA_SUCCESS) {
                 aerial_fh_gpu_dev_semaphore_set_status(sem_gpu_aerial_fh_cell, sem_idx_rx, AERIAL_FH_GPU_SEMAPHORE_STATUS_ERROR);
@@ -4332,8 +4368,8 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
             }
         }
         DOCA_GPUNETIO_VOLATILE(*last_sem_idx_order_h_cell) = last_sem_idx_order;
-        uint32_t *start_cuphy_d_cell=*(start_cuphy_d+cell_idx);
-        DOCA_GPUNETIO_VOLATILE(*start_cuphy_d_cell) = 1;
+        if(start_cuphy_d_cell != nullptr)
+            DOCA_GPUNETIO_VOLATILE(*start_cuphy_d_cell) = 1;
     }
 }
 
