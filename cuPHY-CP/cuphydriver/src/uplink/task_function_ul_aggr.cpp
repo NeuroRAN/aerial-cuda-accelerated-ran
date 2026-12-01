@@ -2142,11 +2142,8 @@ int task_work_function_ul_aggr_2(Worker* worker, void* param, int first_cell, in
         ret_task = slot_map->checkCurrentTask(task_num, slot_map->getNumCells());
         if(ret_task == -1)
         {
-            // An aborted slot (C-plane error, or a deferred release) is not a
-            // pipeline failure: end this task instead of exiting L1.
             NVLOGI(TAG, "Task UL %d Map %u got SlotMapUl abort notification\n", task_num, slot_map->getId());
-            slot_map->addSlotEndTask();
-            return -1;
+            goto error_next;
         }
         else if(ret_task == 1)
             break;
