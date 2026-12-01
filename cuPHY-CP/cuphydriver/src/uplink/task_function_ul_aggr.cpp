@@ -2945,8 +2945,10 @@ Example output log (last entry for 100K slots):
     if(!srs || pdctx->get_ru_type_for_srs_proc() == SINGLE_SECT_MODE)
     {
         ti.add("Wait Slot End Task");
+        bool ul_tasks_pending = false;
         if(slot_map->waitSlotEndTask(num_ul_tasks) < 0)
         {
+            ul_tasks_pending = true;
             NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "waitSlotEnd returned error Map {} target={}",
                        slot_map->getId(), num_ul_tasks);
             if(pdctx->getUlCb(ul_cb))
@@ -2985,7 +2987,15 @@ Example output log (last entry for 100K slots):
 
         ti.add("Slot Map Release");
         PUSH_RANGE_PHYDRV("UL CLEAN", 1);
-        if(ret_task==-1)
+        // A UL task of this slot is still queued (for example an order task
+        // that could not get a worker). Releasing now would let it run on the
+        // reused slot map and count as an ended task of the next slot, so the
+        // last task to end performs the release instead.
+        if(ul_tasks_pending && !slot_map->deferRelease(num_ul_tasks, num_cells))
+        {
+            NVLOGW_FMT(TAG, "SFN {}.{} Slot Map {} release deferred to the last UL task", sfn, slot, slot_map->getId());
+        }
+        else if(ret_task==-1 || ul_tasks_pending)
             slot_map->release(num_cells,false);
         else
             slot_map->release(num_cells,true);
@@ -3174,8 +3184,11 @@ cleanup:
     slot_map->addSlotEndTask();
 
     ti.add("Wait Slot End Task");
+    {
+    bool ul_tasks_pending = false;
     if(slot_map->waitSlotEndTask(num_ul_tasks) < 0)
     {
+        ul_tasks_pending = true;
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "waitSlotEnd returned error");
         if(pdctx->getUlCb(ul_cb))
         {
@@ -3186,11 +3199,15 @@ cleanup:
 
     ti.add("Slot Map Release");
     PUSH_RANGE_PHYDRV("UL CLEAN", 1);
-    if(ret_task==-1)
+    // Same as AGGR 3: a still-queued UL task must not run on a reused slot map.
+    if(ul_tasks_pending && !slot_map->deferRelease(num_ul_tasks, num_cells))
+        NVLOGW_FMT(TAG, "Slot Map {} SRS release deferred to the last UL task", slot_map->getId());
+    else if(ret_task==-1 || ul_tasks_pending)
         slot_map->release(num_cells,false);
     else
         slot_map->release(num_cells,true);
-    POP_RANGE_PHYDRV    
+    POP_RANGE_PHYDRV
+    }
 
     ti.add("End Task");
 

@@ -1888,6 +1888,16 @@ SlotMapUl* PhyDriverCtx::getNextSlotMapUl()
     SlotMapUl* sm  = nullptr;
     int      cnt = 0;
 
+    // Backstop for deferred releases (SlotMapUl::deferRelease): a slot map whose
+    // remaining UL tasks have not ended 100 ms later is released here, so it
+    // cannot hold its PUSCH/PRACH objects forever.
+    {
+        constexpr uint64_t kDeferredReleaseMaxNs = 100ull * NS_X_MS;
+        const uint64_t now_ns = static_cast<uint64_t>(Time::nowNs().count());
+        for(uint32_t i = 0; i < SLOT_MAP_NUM; i++)
+            slot_map_ul_array[i]->releaseIfDeferredStale(now_ns, kDeferredReleaseMaxNs);
+    }
+
     mlock_slot_map_ul.lock();
 
     while(cnt < SLOT_MAP_NUM && slot_map_ul_array[slot_map_ul_index]->reserve() != 0)
@@ -2552,7 +2562,7 @@ OrderEntity* PhyDriverCtx::getNextOrderEntity(int32_t* cell_idx_list,uint8_t cel
     mlock_oentity.lock();
     if(new_order_entity)
     {
-        while(order_entity_list[oentity_index]->reserve(cell_idx_list,cell_idx_list_size,new_order_entity) != 0 && cnt < ORDER_ENTITY_NUM)
+        while(cnt < ORDER_ENTITY_NUM && order_entity_list[oentity_index]->reserve(cell_idx_list,cell_idx_list_size,new_order_entity) != 0)
         {
             oentity_index = (oentity_index + 1) % ORDER_ENTITY_NUM;
             cnt++;
@@ -2790,34 +2800,30 @@ PhyPrachAggr* PhyDriverCtx::getNextPrachAggr(slot_params_aggr* aggr_slot_params)
     const uint64_t now_ns = static_cast<uint64_t>(Time::nowNs().count());
     if(tmp == nullptr)
     {
-        // Every object is held. A UL slot releases its PRACH object within tens
-        // of ms even through AGGR 3 order waits, so one held for longer than
-        // kPrachStaleNs belongs to a slot map that will never release it.
-        // Reclaim the oldest such object instead of failing PRACH until restart.
-        constexpr uint64_t kPrachStaleNs = 500ull * NS_X_MS;
-        PhyPrachAggr* stale = nullptr;
-        uint64_t stale_since = 0;
-        for(int i = 0; i < prach_aggr_x_ctx; i++)
+        // Every object is held. Report the oldest holder (at most once a second)
+        // so a slot map that never releases its PRACH object can be identified.
+        // Do not take the object back: its slot map may still run and release it.
+        static std::atomic<uint64_t> last_report_ns{0};
+        uint64_t last = last_report_ns.load(std::memory_order_relaxed);
+        if(now_ns - last > 1000ull * NS_X_MS && last_report_ns.compare_exchange_strong(last, now_ns))
         {
-            PhyPrachAggr* p = aggr_prach_items[i].get();
-            const uint64_t since = p->getReservedNs();
-            if(p->isActive() && since != 0 && now_ns > since && now_ns - since > kPrachStaleNs &&
-               (stale == nullptr || since < stale_since))
+            PhyPrachAggr* oldest = nullptr;
+            uint64_t oldest_since = 0;
+            for(int i = 0; i < prach_aggr_x_ctx; i++)
             {
-                stale = p;
-                stale_since = since;
+                PhyPrachAggr* p = aggr_prach_items[i].get();
+                const uint64_t since = p->getReservedNs();
+                if(p->isActive() && since != 0 && (oldest == nullptr || since < oldest_since))
+                {
+                    oldest = p;
+                    oldest_since = since;
+                }
             }
-        }
-        if(stale != nullptr)
-        {
-            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                       "Reclaiming PRACH Aggr obj {:x}: held {} ms since SFN {}.{} by UL slot map {} and never released",
-                       stale->getId(), (now_ns - stale_since) / NS_X_MS, stale->getOwnerSfn(), stale->getOwnerSlot(),
-                       stale->getOwnerSlotMap());
-            stale->cleanup();
-            stale->release();
-            if(stale->reserveCellGroup() == 0)
-                tmp = stale;
+            if(oldest != nullptr && now_ns > oldest_since)
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                           "PRACH pool empty: oldest Aggr obj {:x} held {} ms since SFN {}.{} by UL slot map {}",
+                           oldest->getId(), (now_ns - oldest_since) / NS_X_MS, oldest->getOwnerSfn(),
+                           oldest->getOwnerSlot(), oldest->getOwnerSlotMap());
         }
     }
     if(tmp)

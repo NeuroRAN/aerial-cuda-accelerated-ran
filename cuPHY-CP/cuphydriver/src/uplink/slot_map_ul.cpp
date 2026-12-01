@@ -453,8 +453,46 @@ int SlotMapUl::waitULCTasksComplete(int num_tasks) {
 }
 
 int SlotMapUl::addSlotEndTask() {
-    std::atomic_fetch_add(&(atom_ul_end_threads),1);
+    const int ended = std::atomic_fetch_add(&(atom_ul_end_threads),1) + 1;
+    // A deferred release belongs to the task that brings the count to the target.
+    int target = deferred_release_tasks.load(std::memory_order_acquire);
+    if(target > 0 && ended >= target &&
+       deferred_release_tasks.compare_exchange_strong(target, -1, std::memory_order_acq_rel))
+    {
+        NVLOGW_FMT(TAG, "Slot Map {} last UL task ended; running the deferred release", getId());
+        release(deferred_release_cells.load(std::memory_order_relaxed), false);
+    }
     return 0;
+}
+
+bool SlotMapUl::deferRelease(int num_tasks, int num_cells)
+{
+    deferred_release_cells.store(num_cells, std::memory_order_relaxed);
+    deferred_release_ns.store(static_cast<uint64_t>(Time::nowNs().count()), std::memory_order_relaxed);
+    deferred_release_tasks.store(num_tasks, std::memory_order_release);
+    // The last task may have ended before the target was published.
+    int target = num_tasks;
+    if(atom_ul_end_threads.load(std::memory_order_acquire) >= num_tasks &&
+       deferred_release_tasks.compare_exchange_strong(target, -1, std::memory_order_acq_rel))
+        return true;
+    return false;
+}
+
+bool SlotMapUl::releaseIfDeferredStale(uint64_t now_ns, uint64_t max_age_ns)
+{
+    int target = deferred_release_tasks.load(std::memory_order_acquire);
+    if(target <= 0)
+        return false;
+    const uint64_t since = deferred_release_ns.load(std::memory_order_relaxed);
+    if(now_ns <= since || now_ns - since < max_age_ns)
+        return false;
+    if(!deferred_release_tasks.compare_exchange_strong(target, -1, std::memory_order_acq_rel))
+        return false;
+    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+               "Slot Map {} deferred release still waiting after {} ms ({}/{} UL tasks ended); releasing it",
+               getId(), (now_ns - since) / 1000000ull, atom_ul_end_threads.load(), target);
+    release(deferred_release_cells.load(std::memory_order_relaxed), false);
+    return true;
 }
 
 int SlotMapUl::waitSlotEndTask(int num_tasks) {
