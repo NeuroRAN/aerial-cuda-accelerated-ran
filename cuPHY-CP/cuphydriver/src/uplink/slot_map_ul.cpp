@@ -372,7 +372,11 @@ bool SlotMapUl::unlockNextTask(int task_number, int num_cells)
     bool ret      = true;
     // int  expected = task_number;
     // ret           = std::atomic_compare_exchange_strong(&task_current_number, &expected, task_number + 1);
-    task_current_number.fetch_add(num_cells);
+    // -1 is the abort mark (abortTasks). Never add to it: a plain fetch_add
+    // would turn an aborted slot back into a running one, and its queued
+    // tasks would then launch GPU work on a slot whose release is deferred.
+    int current = task_current_number.load();
+    while(current != -1 && !task_current_number.compare_exchange_weak(current, current + num_cells)) {}
     // NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Task {} add {} cells tot is {}", task_number, num_cells, task_current_number.load());
 
     return ret;
