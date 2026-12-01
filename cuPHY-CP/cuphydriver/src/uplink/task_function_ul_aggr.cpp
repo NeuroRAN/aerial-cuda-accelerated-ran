@@ -1747,6 +1747,19 @@ int task_work_function_ul_aggr_3_early_uci_ind(Worker* worker, void* param,int f
     return -1;
 }
 
+// The order task did not launch a kernel for this slot. Publish the PUSCH /
+// PUCCH / PRACH order as an RX timeout on the CPU so AGGR 3 can finish the slot.
+// completeOrderOnCpu CASes the launch state from Pending, so it does nothing if
+// a GPU launch already owns the slot and blocks any later launch for it.
+static void skipOrderOnCpu(PhyDriverCtx* pdctx, SlotMapUl* slot_map, PhyPuschAggr* pusch, int isSrs)
+{
+    OrderEntity* oe = slot_map->aggr_order_entity;
+    if(isSrs != 0 || oe == nullptr)
+        return;
+    if(oe->completeOrderOnCpu(pdctx->getOrderSkipStream(), pusch ? pusch->getSymOrderSigDoneGpuFlag(0) : nullptr))
+        NVLOGW_FMT(TAG, "Slot Map {} order kernel not launched; order completed on CPU as RX timeout", slot_map->getId());
+}
+
 int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void* param, int first_cell, int ok_task_num,int isSrs)
 {
     char name[64];
@@ -1808,6 +1821,10 @@ int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void* param, int fi
     {
         NVLOGW_FMT(TAG,"task_work_function_ul_aggr_1_orderKernel timeout waiting for ULC Tasks, Slot Map {}",slot_map->getId());
 
+        // AGGR 3 may already be past its own ULC wait and abort check, waiting
+        // on this order. No kernel will be launched, so publish the RX timeout
+        // on the CPU; otherwise that AGGR 3 spins on a worker forever.
+        skipOrderOnCpu(pdctx, slot_map, pusch, isSrs);
         slot_map->addSlotEndTask();
 
         ti.add("End Task");
@@ -1821,6 +1838,7 @@ int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void* param, int fi
     {
         NVLOGW_FMT(TAG,"task_work_function_ul_aggr_1_orderKernel Task aborted for Slot Map {}",slot_map->getId());
 
+        skipOrderOnCpu(pdctx, slot_map, pusch, isSrs);
         slot_map->addSlotEndTask();
 
         ti.add("End Task");
@@ -2407,6 +2425,7 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
     sfn = slot_map->getSlot3GPP().sfn_;
     slot = slot_map->getSlot3GPP().slot_;
     bool log_once = false;
+    bool order_cpu_published = false;
     bool pusch_reorder_kernel_timeout_state = false;
     bool pusch_terminating_state = false;
     std::optional<CuphyCuptiScopedExternalId> cuphy_cupti_scoped_external_id;
@@ -2814,6 +2833,28 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
         // byte here; that graph is already running, and the first cell to time
         // out must not make it consume the other cells' IQ. Cancel only after
         // checkOrderCPU reports the kernel has returned.
+        // An order that is still Pending after the CPU order budget was never
+        // launched: its order task was skipped (abort or ULC timeout after this
+        // task entered the loop) or has not found a free UL worker, which this
+        // task and the other spinning AGGR 3 tasks are holding. Nothing is on
+        // the GPU for it, so publish the RX timeout on the CPU and let the slot
+        // finish as missing IQ. The CAS fails when runOrder owns the slot (the
+        // kernel then ends within ul_order_timeout_gpu_ns) and makes any later
+        // runOrder for this slot return EBUSY, so no kernel starts under the
+        // release below.
+        if(oentity && order_waiter.stillWaiting() && (pusch || pucch || prach) &&
+           (Time::nowNs() - start_t).count() > static_cast<int64_t>(pdctx->getUlOrderTimeoutCPU()))
+        {
+            if(oentity->completeOrderOnCpu(pdctx->getOrderSkipStream(), pusch ? pusch->getSymOrderSigDoneGpuFlag(0) : nullptr) &&
+               !order_cpu_published)
+            {
+                order_cpu_published = true;
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                           "SFN {}.{} Slot Map {} order kernel never launched after {} ns; completed the order on the CPU as RX timeout",
+                           sfn, slot, slot_map->getId(), pdctx->getUlOrderTimeoutCPU());
+            }
+        }
+
         if((order_waiter.stillWaiting())&&(Time::nowNs() - start_t > order_wait_thresh_t) && pusch)
         {
             bool terminate_pusch = false;
