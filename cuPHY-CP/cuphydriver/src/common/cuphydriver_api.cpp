@@ -2116,10 +2116,14 @@ namespace {
                     goto cleanup_err;
                 }
                 else
+                {
+                    if(slot_map_ul)
+                        aggr_prach_ptr->setOwnerSlotMap(static_cast<int>(slot_map_ul->getId()));
                     NVLOGI_FMT(TAG, "SFN {}.{} Map {} with MU {} got PRACH Aggr obj {:x} at {}",
                             sc->cell_groups.slot.slot_3gpp.sfn_, sc->cell_groups.slot.slot_3gpp.slot_, slot_map_ul->getId(),
                             mu, aggr_prach_ptr->getId(), Time::nowNs().count()
                         );
+                }
                 ul_task_count++;
             }
 

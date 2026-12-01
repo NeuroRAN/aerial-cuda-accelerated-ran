@@ -826,7 +826,7 @@ DLOutputBuffer* Cell::getNextDlBuffer()
     int             cnt   = 0;
 
     mlock_dlbuf.lock();
-    while(dlbuf_list[dlbuf_index]->reserve() != 0 && cnt < DL_OUTPUT_BUFFER_NUM_PER_CELL)
+    while(cnt < DL_OUTPUT_BUFFER_NUM_PER_CELL && dlbuf_list[dlbuf_index]->reserve() != 0)
     {
         dlbuf_index = (dlbuf_index + 1) % DL_OUTPUT_BUFFER_NUM_PER_CELL;
         cnt++;
@@ -852,7 +852,7 @@ ULInputBuffer* Cell::getNextUlBufferST1()
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(this->getPhyDriverHandler()).get();
     uint8_t ul_input_buffer_num_per_cell = pdctx->getUlInputBufferPerCell();
     mlock_ulbuf_st1.lock();
-    while(ulbuf_st1_list[ulbuf_st1_index]->reserve() != 0 && cnt < ul_input_buffer_num_per_cell)
+    while(cnt < ul_input_buffer_num_per_cell && ulbuf_st1_list[ulbuf_st1_index]->reserve() != 0)
     {
         ulbuf_st1_index = (ulbuf_st1_index + 1) % ul_input_buffer_num_per_cell;
         cnt++;
@@ -879,7 +879,7 @@ ULInputBuffer* Cell::getNextUlBufferST2()
     uint8_t ul_input_buffer_num_per_cell_srs = pdctx->getUlInputBufferPerCellSrs();
 
     mlock_ulbuf_st2.lock();
-    while(ulbuf_st2_list[ulbuf_st2_index]->reserve() != 0 && cnt < ul_input_buffer_num_per_cell_srs)
+    while(cnt < ul_input_buffer_num_per_cell_srs && ulbuf_st2_list[ulbuf_st2_index]->reserve() != 0)
     {
         ulbuf_st2_index = (ulbuf_st2_index + 1) % ul_input_buffer_num_per_cell_srs;
         cnt++;
@@ -906,7 +906,7 @@ ULInputBuffer* Cell::getNextUlBufferST3()
     uint8_t ul_input_buffer_num_per_cell = pdctx->getUlInputBufferPerCell();
     mlock_ulbuf_st3.lock();
 
-    while(ulbuf_st3_list[ulbuf_st3_index]->reserve() != 0 && cnt < ul_input_buffer_num_per_cell)
+    while(cnt < ul_input_buffer_num_per_cell && ulbuf_st3_list[ulbuf_st3_index]->reserve() != 0)
     {
         ulbuf_st3_index = (ulbuf_st3_index + 1) % ul_input_buffer_num_per_cell;
         cnt++;

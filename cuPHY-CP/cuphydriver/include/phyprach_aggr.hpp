@@ -174,6 +174,30 @@ public:
      */
     void         changePhyObj();
 
+    // ---- Pool ownership (leak recovery) ----
+    // getNextPrachAggr() stamps the reservation time and slot; the enqueue path
+    // adds the UL slot map id. The pool has only prach_aggr_per_ctx objects, so
+    // one slot map that never releases its object takes PRACH away from every
+    // cell until restart. The pool reclaims an object held far longer than any
+    // UL slot can hold it, and logs who held it.
+    void         setReserved(uint64_t now_ns, int sfn, int slot)
+    {
+        owner_sfn_.store(sfn, std::memory_order_relaxed);
+        owner_slot_.store(slot, std::memory_order_relaxed);
+        owner_slot_map_.store(-1, std::memory_order_relaxed);
+        reserved_ns_.store(now_ns, std::memory_order_release);
+    }
+    void         setOwnerSlotMap(int id) { owner_slot_map_.store(id, std::memory_order_relaxed); }
+    uint64_t     getReservedNs() const { return reserved_ns_.load(std::memory_order_acquire); }
+    int          getOwnerSfn() const { return owner_sfn_.load(std::memory_order_relaxed); }
+    int          getOwnerSlot() const { return owner_slot_.load(std::memory_order_relaxed); }
+    int          getOwnerSlotMap() const { return owner_slot_map_.load(std::memory_order_relaxed); }
+    int          release() override
+    {
+        reserved_ns_.store(0, std::memory_order_release);
+        return PhyChannel::release();
+    }
+
     // ---- Offload (nonslot_lp) CONFIG reconfiguration ----
     // Additive PRACH-specific staging used by PrachOffloadReconfig. The legacy
     // getNextPrachAggr() path does not use these.
@@ -395,6 +419,11 @@ private:
     // Cell buffer information: pairs of {cell_id, {buffer_idx, num_occasions}}
     std::array<std::pair<int, std::pair<int, size_t>>, MAX_CELLS_PER_SLOT> cell_buffer_info{};
     size_t cell_buffer_info_size{};  //!< Number of valid entries in cell_buffer_info
+
+    std::atomic<uint64_t> reserved_ns_{0};     //!< Reservation time, 0 when released
+    std::atomic<int>      owner_sfn_{-1};      //!< SFN of the reserving slot
+    std::atomic<int>      owner_slot_{-1};     //!< Slot of the reserving slot
+    std::atomic<int>      owner_slot_map_{-1}; //!< UL slot map id that holds the object
 };
 
 #endif
