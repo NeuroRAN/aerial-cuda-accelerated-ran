@@ -2555,16 +2555,19 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
                         continue;
                     }
                     cell_ptr->updateMetric(CellMetric::kUlSlotsTotal, 1);
-                    if(oentity->getOrderExitCondition(ii)!=ORDER_KERNEL_EXIT_PRB && cell_ptr->getPuschDynPrmIndex(slot) != -1)
+                    // Slots without PUSCH still wait for the order kernel. Only use the
+                    // per-cell PUSCH index when this slot has a PUSCH channel.
+                    const int pusch_dyn_index = pusch ? cell_ptr->getPuschDynPrmIndex(slot) : -1;
+                    if(oentity->getOrderExitCondition(ii)!=ORDER_KERNEL_EXIT_PRB && pusch_dyn_index != -1)
                     {
-                        cell_timeout_list[cell_ptr->getPuschDynPrmIndex(slot)]=oentity->getOrderExitCondition(ii);
+                        cell_timeout_list[pusch_dyn_index]=oentity->getOrderExitCondition(ii);
                         if(pusch->getSetupStatus() == CH_SETUP_DONE_NO_ERROR && pusch->getRunStatus() == CH_RUN_DONE_NO_ERROR)
                         {
                             pusch_terminating_state = true;
                             pusch->setWorkCancelFlag();
                         }
                         NVLOGE_FMT(TAG, AERIAL_CUPHY_API_EVENT, "SFN {}.{} Slot Map {} Order kernel timeout error (exit condition {}) for cell index {} Dyn index {}! {}",
-                                sfn, slot, slot_map->getId(), oentity->getOrderExitCondition(ii), ii, cell_ptr->getPuschDynPrmIndex(slot),
+                                sfn, slot, slot_map->getId(), oentity->getOrderExitCondition(ii), ii, pusch_dyn_index,
                                 pusch_terminating_state ? "Attempting PUSCH pipeline termination" : "Not attempting PUSCH pipeline termination due to PUSCH cuPHY setup and/or channel error");
                         ok_timeout = true;
                         cell_error_list[cell_error_count++]=cell_ptr->getIdx();
@@ -2577,7 +2580,7 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
                             uint32_t ok_timeout = cell_ptr->num_consecutive_ok_timeout.load();
                             if(ok_timeout >= pdctx->getAggr_obj_non_avail_th()/2)
                             {
-                                NVLOGE_FMT(TAG,AERIAL_CUPHY_API_EVENT,"SFN {}.{} Slot Map {} cell index {} Dyn index {} setting as unhealthy!",sfn,slot,slot_map->getId(),ii,cell_ptr->getPuschDynPrmIndex(slot));
+                                NVLOGE_FMT(TAG,AERIAL_CUPHY_API_EVENT,"SFN {}.{} Slot Map {} cell index {} Dyn index {} setting as unhealthy!",sfn,slot,slot_map->getId(),ii,pusch_dyn_index);
                                 cell_ptr->setUnhealthy();
                             }
                         }
@@ -2586,20 +2589,20 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
                             cell_ptr->num_consecutive_ok_timeout = 0;
                             if(cell_ptr->isHealthy() == false)
                             {
-                                if(ulbuf_st1 && cell_ptr->getPuschDynPrmIndex(slot) != -1)
+                                if(ulbuf_st1 && pusch_dyn_index != -1)
                                 {
                                     // If cell was marked as unhealthty, order kernel did not wait for UL traffic on this cell and exited early with ORDER_KERNEL_EXIT_PRB to avoid
                                     // impacing other cells. However, we need to mark the tbCrc for this cell as CRC_FAIL. Hence set the error condition for this cell in cell_timeout_list
-                                    cell_timeout_list[cell_ptr->getPuschDynPrmIndex(slot)]=ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT;
+                                    cell_timeout_list[pusch_dyn_index]=ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT;
                                     NVLOGI_FMT(TAG, "SFN {}.{} Slot Map {} cell index {} Dyn index {} add to cell_timeout error_code={}",
-                                        sfn,slot,slot_map->getId(),ii,cell_ptr->getPuschDynPrmIndex(slot), +ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT);
+                                        sfn,slot,slot_map->getId(),ii,pusch_dyn_index, +ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT);
                                     if(ok_timeout == false)
                                         cell_error_list[cell_error_count++]=cell_ptr->getIdx();
                                 }
                                 uint32_t unhealthy_slots = cell_ptr->num_consecutive_unhealthy_slots.load();
                                 if(unhealthy_slots >= pdctx->get_max_ru_unhealthy_slots())
                                 {
-                                    NVLOGE_FMT(TAG,AERIAL_CUPHY_API_EVENT,"SFN {}.{} Slot Map {} cell index {} Dyn index {} setting as healthy!",sfn,slot,slot_map->getId(),ii,cell_ptr->getPuschDynPrmIndex(slot));
+                                    NVLOGE_FMT(TAG,AERIAL_CUPHY_API_EVENT,"SFN {}.{} Slot Map {} cell index {} Dyn index {} setting as healthy!",sfn,slot,slot_map->getId(),ii,pusch_dyn_index);
                                     cell_ptr->setHealthy();
                                     cell_ptr->num_consecutive_unhealthy_slots = 0;
                                 }
