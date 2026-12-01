@@ -453,9 +453,11 @@ int SlotMapUl::waitULCTasksComplete(int num_tasks) {
 }
 
 int SlotMapUl::addSlotEndTask() {
-    const int ended = std::atomic_fetch_add(&(atom_ul_end_threads),1) + 1;
+    // seq_cst on both sides of the handshake with deferRelease(): with acquire/
+    // release the store-load pairs may reorder on ARM64 and both sides miss.
+    const int ended = atom_ul_end_threads.fetch_add(1, std::memory_order_seq_cst) + 1;
     // A deferred release belongs to the task that brings the count to the target.
-    int target = deferred_release_tasks.load(std::memory_order_acquire);
+    int target = deferred_release_tasks.load(std::memory_order_seq_cst);
     if(target > 0 && ended >= target &&
        deferred_release_tasks.compare_exchange_strong(target, -1, std::memory_order_acq_rel))
     {
@@ -469,11 +471,11 @@ bool SlotMapUl::deferRelease(int num_tasks, int num_cells)
 {
     deferred_release_cells.store(num_cells, std::memory_order_relaxed);
     deferred_release_ns.store(static_cast<uint64_t>(Time::nowNs().count()), std::memory_order_relaxed);
-    deferred_release_tasks.store(num_tasks, std::memory_order_release);
+    deferred_release_tasks.store(num_tasks, std::memory_order_seq_cst);
     // The last task may have ended before the target was published.
     int target = num_tasks;
-    if(atom_ul_end_threads.load(std::memory_order_acquire) >= num_tasks &&
-       deferred_release_tasks.compare_exchange_strong(target, -1, std::memory_order_acq_rel))
+    if(atom_ul_end_threads.load(std::memory_order_seq_cst) >= num_tasks &&
+       deferred_release_tasks.compare_exchange_strong(target, -1, std::memory_order_seq_cst))
         return true;
     return false;
 }

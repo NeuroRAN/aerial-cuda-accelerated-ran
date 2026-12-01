@@ -2305,16 +2305,19 @@ int task_work_function_ul_aggr_2(Worker* worker, void* param, int first_cell, in
     }
     POP_RANGE_PHYDRV
 
-    slot_map->addSlotEndTask();
-
     start_t_3 = Time::nowNs();
 
+    // Unlock before addSlotEndTask(): that call can run a deferred release of
+    // this slot map, after which the map must not be touched.
     ti.add("Unlock Next Task");
     if(slot_map->unlockNextTask(task_num, num_cells) == false)
     {
         NVLOGE(TAG, AERIAL_CUPHYDRV_API_EVENT, "Task %d can't activate the next one\n", task_num );
+        slot_map->addSlotEndTask();
         return -1;
     }
+
+    slot_map->addSlotEndTask();
 
     ti.add("End Task");
 
@@ -2991,6 +2994,11 @@ Example output log (last entry for 100K slots):
         // that could not get a worker). Releasing now would let it run on the
         // reused slot map and count as an ended task of the next slot, so the
         // last task to end performs the release instead.
+        // Abort first: the queued tasks then take their aborted early return
+        // (no GPU launch; the order task completes the order on the CPU)
+        // instead of launching work on objects the deferred release frees.
+        if(ul_tasks_pending)
+            slot_map->abortTasks();
         if(ul_tasks_pending && !slot_map->deferRelease(num_ul_tasks, num_cells))
         {
             NVLOGW_FMT(TAG, "SFN {}.{} Slot Map {} release deferred to the last UL task", sfn, slot, slot_map->getId());
@@ -3200,6 +3208,8 @@ cleanup:
     ti.add("Slot Map Release");
     PUSH_RANGE_PHYDRV("UL CLEAN", 1);
     // Same as AGGR 3: a still-queued UL task must not run on a reused slot map.
+    if(ul_tasks_pending)
+        slot_map->abortTasks();
     if(ul_tasks_pending && !slot_map->deferRelease(num_ul_tasks, num_cells))
         NVLOGW_FMT(TAG, "Slot Map {} SRS release deferred to the last UL task", slot_map->getId());
     else if(ret_task==-1 || ul_tasks_pending)
