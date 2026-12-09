@@ -260,6 +260,14 @@ int HarqBucket::getBuffer(HarqBuffer ** hb_ptr, uint32_t rnti, uint32_t harq_pid
 
 // Release this exact buffer from bucket_map
 int HarqBucket::pullBuffer(HarqBuffer * hb_ptr) {
+    return unlinkBuffer(hb_ptr, false);
+}
+
+int HarqBucket::orphanBuffer(HarqBuffer * hb_ptr) {
+    return unlinkBuffer(hb_ptr, true);
+}
+
+int HarqBucket::unlinkBuffer(HarqBuffer * hb_ptr, bool mark_orphaned) {
     if(hb_ptr == nullptr)
         return EINVAL;
     const uint32_t harq_pid = hb_ptr->getHarqPid();
@@ -274,6 +282,9 @@ int HarqBucket::pullBuffer(HarqBuffer * hb_ptr) {
         if(bucket_map[r_index][harq_pid].hb_rnti_v[k] == hb_ptr)
         {
             bucket_map[r_index][harq_pid].hb_rnti_v[k] = nullptr;
+            // Set under the entry lock: a release that then fails to find this pointer is guaranteed to see the mark.
+            if(mark_orphaned)
+                hb_ptr->setOrphaned();
             found = true;
             break;
         }
@@ -520,15 +531,31 @@ int HarqPoolManager::bucketAllocateBuffer(HarqBuffer ** hb_ptr, size_t buf_size,
         if((*hb_ptr)->isInUse() == true && (now - (*hb_ptr)->getTimestampLastUsed()).count() > HQBUF_STALE_IN_USE_NS)
         {
             HarqBuffer * stale = *hb_ptr;
-            if(hb_bucket_list[rnti%MAX_BUCKET_ENTRY]->pullBuffer(stale) == 0)
+            (*hb_ptr) = nullptr;
+            // Read for the log before the unlink: once it is unlinked, its slot may hand it back to the pool.
+            const uint16_t stale_sfn = stale->getSfn();
+            const uint16_t stale_slot = stale->getSlot();
+            const int64_t stale_ms = (now - stale->getTimestampLastUsed()).count() / 1000000;
+            // Unlink and mark orphaned in one critical section of the bucket entry (orphanBuffer). If the pointer is
+            // already gone, the slot's own release won the race and gave the buffer back to its pool: never touch it
+            // again, just allocate.
+            if(hb_bucket_list[rnti%MAX_BUCKET_ENTRY]->orphanBuffer(stale) == 0)
             {
-                stale->setOrphaned();
                 const uint64_t n = nof_orphaned_buffers.fetch_add(1) + 1;
                 NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SFN {}.{}: orphaning hqbuf rnti {} hpid {} cell_id {} of SFN {}.{}, in use for {} ms (aborted slot); allocating a new one ({} orphaned so far)",
-                    sfn, slot, rnti, harq_pid, cell_id, stale->getSfn(), stale->getSlot(),
-                    (now - stale->getTimestampLastUsed()).count() / 1000000, n);
-                return bucketAllocateBuffer(hb_ptr, buf_size, rnti, harq_pid, ndi, cell_id, is_bundled_pdu, pusch_aggr_factor, sfn, slot);
+                    sfn, slot, rnti, harq_pid, cell_id, stale_sfn, stale_slot, stale_ms, n);
+                // The slot may have finished with the buffer (unsetInUse) just before the mark was set, after its own
+                // releaseIfOrphaned() check. Both sides store their flag before loading the other's (seq_cst), so at
+                // least one of them sees the orphan as idle; clearOrphaned() lets only one of them return it.
+                if(!stale->isInUse())
+                    (void)releaseIfOrphaned(stale);
             }
+            else
+            {
+                NVLOGI_FMT(TAG, "SFN {}.{}: stale hqbuf rnti {} hpid {} cell_id {} released by its slot meanwhile; allocating a new one",
+                    sfn, slot, rnti, harq_pid, cell_id);
+            }
+            return bucketAllocateBuffer(hb_ptr, buf_size, rnti, harq_pid, ndi, cell_id, is_bundled_pdu, pusch_aggr_factor, sfn, slot);
         }
 
         /* If the buffer was found in bucket and is still in use - means MAC reusing harq buffer while UL processing still in flight. Cannot honor
@@ -641,24 +668,17 @@ int HarqPoolManager::bucketReleaseBuffer(HarqBuffer * hb_ptr) {
         return EINVAL;
 
     // An orphaned buffer has no bucket entry any more (its key now belongs to a replacement buffer): only give it back
-    // to its pool. The exchange makes a second release of the same orphan a no-op.
+    // to its pool.
     if(hb_ptr->isOrphaned())
-    {
-        if(!hb_ptr->clearOrphaned())
-            return -1;
-        hb_pool = poolFind(hb_ptr->getSize());
-        if(hb_pool == nullptr || hb_pool->pushBuffer(hb_ptr))
-        {
-            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "could not return orphaned hqbuf {} (size {}) to its pool", reinterpret_cast<void*>(hb_ptr), hb_ptr->getSize());
-            return -1;
-        }
-        NVLOGI_FMT(TAG, "orphaned hqbuf {} returned to its pool", reinterpret_cast<void*>(hb_ptr));
-        return 0;
-    }
+        return releaseOrphan(hb_ptr);
 
     // Remove this exact buffer from its bucket
     if(hb_bucket_list[hb_ptr->getRnti()%MAX_BUCKET_ENTRY]->pullBuffer(hb_ptr))
     {
+        // bucketAllocateBuffer() may have orphaned it after the check above. The mark is set under the bucket-entry
+        // lock that this failed pull also took, so it is visible here.
+        if(hb_ptr->isOrphaned())
+            return releaseOrphan(hb_ptr);
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SFN {}.{} buffer {} not found for rnti {} hpid {} cell_id {}",
             hb_ptr->getSfn(), hb_ptr->getSlot(), reinterpret_cast<void*>(hb_ptr), hb_ptr->getRnti(), hb_ptr->getHarqPid(), hb_ptr->getCellId());
         return -1;
@@ -677,6 +697,20 @@ int HarqPoolManager::bucketReleaseBuffer(HarqBuffer * hb_ptr) {
         return -1;
     }
 
+    return 0;
+}
+
+int HarqPoolManager::releaseOrphan(HarqBuffer * hb_ptr) {
+    // The exchange makes a second release of the same orphan a no-op.
+    if(!hb_ptr->clearOrphaned())
+        return -1;
+    HarqPool * hb_pool = poolFind(hb_ptr->getSize());
+    if(hb_pool == nullptr || hb_pool->pushBuffer(hb_ptr))
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "could not return orphaned hqbuf {} (size {}) to its pool", reinterpret_cast<void*>(hb_ptr), hb_ptr->getSize());
+        return -1;
+    }
+    NVLOGI_FMT(TAG, "orphaned hqbuf {} returned to its pool", reinterpret_cast<void*>(hb_ptr));
     return 0;
 }
 

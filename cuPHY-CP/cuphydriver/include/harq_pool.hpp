@@ -499,9 +499,20 @@ public:
      */
     int pullBuffer(HarqBuffer * hb_ptr);
 
+    /**
+     * @brief Remove this exact HARQ buffer from the bucket and mark it orphaned, in one critical section
+     *
+     * A concurrent release whose pullBuffer(hb_ptr) then fails is guaranteed to see the orphaned mark.
+     *
+     * @param hb_ptr - HARQ buffer pointer
+     * @return 0 on success, -1 if the buffer is not in the bucket (it was released meanwhile)
+     */
+    int orphanBuffer(HarqBuffer * hb_ptr);
+
     struct HarqBucketEntry  bucket_map[MAX_BUCKET_ENTRY][MAX_HARQ_PID]; ///< 2D map of bucket entries [entry_index][harq_pid] for collision handling
 
 protected:
+    int unlinkBuffer(HarqBuffer * hb_ptr, bool mark_orphaned); ///< Pointer pull; optionally sets the orphaned mark under the entry lock
     int                     rnti;                              ///< RNTI modulo value this bucket handles
 };
 
@@ -685,6 +696,14 @@ public:
      * @return true if the buffer was orphaned and has been released
      */
     bool releaseIfOrphaned(HarqBuffer * hb_ptr);
+
+    /**
+     * @brief Give an orphaned buffer back to its pool; only the caller that clears the mark does it
+     *
+     * @param hb_ptr - HARQ buffer pointer (orphaned)
+     * @return 0 if this call returned it to its pool, -1 otherwise
+     */
+    int releaseOrphan(HarqBuffer * hb_ptr);
     
     /**
      * @brief Clean up unused HARQ buffers from all buckets
