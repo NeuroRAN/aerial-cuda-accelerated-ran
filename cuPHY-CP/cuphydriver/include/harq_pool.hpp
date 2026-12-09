@@ -499,6 +499,13 @@ public:
      */
     int pullBuffer(HarqBuffer * hb_ptr);
 
+    /// What orphanIfStale() copies from the orphaned buffer for the log
+    struct HqbufStaleInfo {
+        uint16_t sfn = 0;
+        uint16_t slot = 0;
+        int64_t  age_ms = 0;
+    };
+
     /**
      * @brief Detach a stale in-use HARQ buffer from the bucket and mark it orphaned, in one critical section
      *
@@ -510,9 +517,10 @@ public:
      * @param harq_pid - HARQ process ID that was searched
      * @param now - current time
      * @param stale_ns - in-use time after which the buffer is stale
+     * @param info - on success, the orphaned buffer's SFN, slot and in-use time, copied under the lock (for the log)
      * @return 0 if orphaned, 1 if still in the bucket but no longer stale, -1 if no longer in the bucket
      */
-    int orphanIfStale(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, t_ns now, int64_t stale_ns);
+    int orphanIfStale(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, t_ns now, int64_t stale_ns, HqbufStaleInfo & info);
 
     struct HarqBucketEntry  bucket_map[MAX_BUCKET_ENTRY][MAX_HARQ_PID]; ///< 2D map of bucket entries [entry_index][harq_pid] for collision handling
 
