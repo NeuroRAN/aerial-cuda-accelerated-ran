@@ -500,19 +500,23 @@ public:
     int pullBuffer(HarqBuffer * hb_ptr);
 
     /**
-     * @brief Remove this exact HARQ buffer from the bucket and mark it orphaned, in one critical section
+     * @brief Detach a stale in-use HARQ buffer from the bucket and mark it orphaned, in one critical section
      *
-     * A concurrent release whose pullBuffer(hb_ptr) then fails is guaranteed to see the orphaned mark.
+     * Under the entry lock of (rnti, harq_pid), the buffer must still be in the bucket, in use, and last used more
+     * than stale_ns before now. A concurrent release whose pullBuffer(hb_ptr) then fails is guaranteed to see the mark.
      *
-     * @param hb_ptr - HARQ buffer pointer
-     * @return 0 on success, -1 if the buffer is not in the bucket (it was released meanwhile)
+     * @param hb_ptr - HARQ buffer pointer found by getBuffer(rnti, harq_pid, ...)
+     * @param rnti - RNTI that was searched
+     * @param harq_pid - HARQ process ID that was searched
+     * @param now - current time
+     * @param stale_ns - in-use time after which the buffer is stale
+     * @return 0 if orphaned, 1 if still in the bucket but no longer stale, -1 if no longer in the bucket
      */
-    int orphanBuffer(HarqBuffer * hb_ptr);
+    int orphanIfStale(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, t_ns now, int64_t stale_ns);
 
     struct HarqBucketEntry  bucket_map[MAX_BUCKET_ENTRY][MAX_HARQ_PID]; ///< 2D map of bucket entries [entry_index][harq_pid] for collision handling
 
 protected:
-    int unlinkBuffer(HarqBuffer * hb_ptr, bool mark_orphaned); ///< Pointer pull; optionally sets the orphaned mark under the entry lock
     int                     rnti;                              ///< RNTI modulo value this bucket handles
 };
 
