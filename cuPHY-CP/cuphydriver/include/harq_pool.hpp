@@ -522,6 +522,19 @@ public:
      */
     int orphanIfStale(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, t_ns now, int64_t stale_ns, HqbufStaleInfo & info);
 
+    /**
+     * @brief Claim an idle HARQ buffer found by getBuffer() for reuse
+     *
+     * Under the entry lock of (rnti, harq_pid): if the buffer is still in the bucket (so not orphaned), set it in use
+     * with a fresh timestamp.
+     *
+     * @param hb_ptr - HARQ buffer pointer found by getBuffer(rnti, harq_pid, ...)
+     * @param rnti - RNTI that was searched
+     * @param harq_pid - HARQ process ID that was searched
+     * @return 0 if claimed, -1 if no longer in the bucket
+     */
+    int claimIdleBuffer(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid);
+
     struct HarqBucketEntry  bucket_map[MAX_BUCKET_ENTRY][MAX_HARQ_PID]; ///< 2D map of bucket entries [entry_index][harq_pid] for collision handling
 
 protected:
