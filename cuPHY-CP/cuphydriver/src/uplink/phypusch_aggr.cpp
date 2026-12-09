@@ -1601,6 +1601,12 @@ int PhyPuschAggr::callback(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeo
                             }
                         }
                     }
+                    // A buffer kept for a retransmission but orphaned meanwhile (its slot ran more than
+                    // HQBUF_STALE_IN_USE_NS late) has no bucket entry any more: give it back to its pool.
+                    else if(hb_pool_m->releaseIfOrphaned(hb_slot[hb_slot_index]))
+                    {
+                        count++;
+                    }
                     hb_slot_index++;
                 }
             }        

@@ -258,6 +258,31 @@ int HarqBucket::getBuffer(HarqBuffer ** hb_ptr, uint32_t rnti, uint32_t harq_pid
     return 0;
 }
 
+// Release this exact buffer from bucket_map
+int HarqBucket::pullBuffer(HarqBuffer * hb_ptr) {
+    if(hb_ptr == nullptr)
+        return EINVAL;
+    const uint32_t harq_pid = hb_ptr->getHarqPid();
+    if(harq_pid >= MAX_HARQ_PID)
+        return EINVAL;
+    const int r_index = (hb_ptr->getRnti()%256)/MAX_BUCKET_ENTRY;
+    bool found = false;
+
+    bucket_map[r_index][harq_pid].mlock.lock();
+    for(int k=0; k<MAX_BUCKET_MAP_ENTRIES; k++)
+    {
+        if(bucket_map[r_index][harq_pid].hb_rnti_v[k] == hb_ptr)
+        {
+            bucket_map[r_index][harq_pid].hb_rnti_v[k] = nullptr;
+            found = true;
+            break;
+        }
+    }
+    bucket_map[r_index][harq_pid].mlock.unlock();
+
+    return found ? 0 : -1;
+}
+
 // Release a buffer, clean from bucket_map
 int HarqBucket::pullBuffer(uint32_t rnti, uint32_t harq_pid, uint64_t cell_id) {
     int r_index = (rnti%256)/MAX_BUCKET_ENTRY;
@@ -490,6 +515,22 @@ int HarqPoolManager::bucketAllocateBuffer(HarqBuffer ** hb_ptr, size_t buf_size,
         NVLOGD_FMT(TAG, "hb_bucket_list[{}] found (rnti {}, harq_pid {}) ndi == {}, tx_count = {}",
             rnti%MAX_BUCKET_ENTRY, rnti, harq_pid, *ndi,(*hb_ptr)->getTxCount());
 
+        /* A buffer in use for longer than any PUSCH takes belongs to an aborted slot that never released it. Detach it
+           (it goes back to its pool if that slot ever releases it) and give this PUSCH a fresh buffer. */
+        if((*hb_ptr)->isInUse() == true && (now - (*hb_ptr)->getTimestampLastUsed()).count() > HQBUF_STALE_IN_USE_NS)
+        {
+            HarqBuffer * stale = *hb_ptr;
+            if(hb_bucket_list[rnti%MAX_BUCKET_ENTRY]->pullBuffer(stale) == 0)
+            {
+                stale->setOrphaned();
+                const uint64_t n = nof_orphaned_buffers.fetch_add(1) + 1;
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SFN {}.{}: orphaning hqbuf rnti {} hpid {} cell_id {} of SFN {}.{}, in use for {} ms (aborted slot); allocating a new one ({} orphaned so far)",
+                    sfn, slot, rnti, harq_pid, cell_id, stale->getSfn(), stale->getSlot(),
+                    (now - stale->getTimestampLastUsed()).count() / 1000000, n);
+                return bucketAllocateBuffer(hb_ptr, buf_size, rnti, harq_pid, ndi, cell_id, is_bundled_pdu, pusch_aggr_factor, sfn, slot);
+            }
+        }
+
         /* If the buffer was found in bucket and is still in use - means MAC reusing harq buffer while UL processing still in flight. Cannot honor
            this request as it will lead to race condition. Return failure. */
         if((*hb_ptr)->isInUse() == true)
@@ -599,8 +640,24 @@ int HarqPoolManager::bucketReleaseBuffer(HarqBuffer * hb_ptr) {
     if(hb_ptr == nullptr)
         return EINVAL;
 
-    // Remove buffer from bucket
-    if(hb_bucket_list[hb_ptr->getRnti()%MAX_BUCKET_ENTRY]->pullBuffer(hb_ptr->getRnti(), hb_ptr->getHarqPid(),hb_ptr->getCellId()))
+    // An orphaned buffer has no bucket entry any more (its key now belongs to a replacement buffer): only give it back
+    // to its pool. The exchange makes a second release of the same orphan a no-op.
+    if(hb_ptr->isOrphaned())
+    {
+        if(!hb_ptr->clearOrphaned())
+            return -1;
+        hb_pool = poolFind(hb_ptr->getSize());
+        if(hb_pool == nullptr || hb_pool->pushBuffer(hb_ptr))
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "could not return orphaned hqbuf {} (size {}) to its pool", reinterpret_cast<void*>(hb_ptr), hb_ptr->getSize());
+            return -1;
+        }
+        NVLOGI_FMT(TAG, "orphaned hqbuf {} returned to its pool", reinterpret_cast<void*>(hb_ptr));
+        return 0;
+    }
+
+    // Remove this exact buffer from its bucket
+    if(hb_bucket_list[hb_ptr->getRnti()%MAX_BUCKET_ENTRY]->pullBuffer(hb_ptr))
     {
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SFN {}.{} buffer {} not found for rnti {} hpid {} cell_id {}",
             hb_ptr->getSfn(), hb_ptr->getSlot(), reinterpret_cast<void*>(hb_ptr), hb_ptr->getRnti(), hb_ptr->getHarqPid(), hb_ptr->getCellId());
@@ -621,6 +678,12 @@ int HarqPoolManager::bucketReleaseBuffer(HarqBuffer * hb_ptr) {
     }
 
     return 0;
+}
+
+bool HarqPoolManager::releaseIfOrphaned(HarqBuffer * hb_ptr) {
+    if(hb_ptr == nullptr || !hb_ptr->isOrphaned() || hb_ptr->getRefCount() > 0)
+        return false;
+    return bucketReleaseBuffer(hb_ptr) == 0;
 }
 
 int HarqPoolManager::unsetInUse(HarqBuffer * hb_ptr) {
