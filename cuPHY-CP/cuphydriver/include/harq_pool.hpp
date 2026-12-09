@@ -541,9 +541,10 @@ public:
      * @param hb_ptr - HARQ buffer pointer found by getBuffer(rnti, harq_pid, ...)
      * @param rnti - RNTI that was searched
      * @param harq_pid - HARQ process ID that was searched
-     * @return 0 if claimed, -1 if no longer in the bucket or no longer idle
+     * @param cell_id - cell that was searched (the buffer must still carry this RNTI and cell)
+     * @return 0 if claimed, -1 if no longer in the bucket, no longer this key's or no longer idle
      */
-    int claimIdleBuffer(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid);
+    int claimIdleBuffer(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, uint64_t cell_id);
 
     struct HarqBucketEntry  bucket_map[MAX_BUCKET_ENTRY][MAX_HARQ_PID]; ///< 2D map of bucket entries [entry_index][harq_pid] for collision handling
 

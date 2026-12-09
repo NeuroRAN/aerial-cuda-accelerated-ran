@@ -323,7 +323,7 @@ int HarqBucket::orphanIfStale(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_
     return ret;
 }
 
-int HarqBucket::claimIdleBuffer(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid) {
+int HarqBucket::claimIdleBuffer(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, uint64_t cell_id) {
     if(hb_ptr == nullptr || harq_pid >= MAX_HARQ_PID)
         return EINVAL;
     const int r_index = (rnti%256)/MAX_BUCKET_ENTRY;
@@ -337,7 +337,8 @@ int HarqBucket::claimIdleBuffer(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t har
             // orphanIfStale() unlinks and marks under this lock, so a buffer still found here is not orphaned. Take it only
             // on the idle -> in-use transition: a second claimer, or a buffer recycled into this row (HarqPool::pullBuffer
             // sets in_use before the insert), fails here. The fresh timestamp keeps orphanIfStale() off a claimed buffer.
-            if(!hb_ptr->isOrphaned() && hb_ptr->trySetInUse())
+            if(!hb_ptr->isOrphaned() && hb_ptr->getRnti() == rnti && hb_ptr->getCellId() == cell_id &&
+               hb_ptr->trySetInUse())
             {
                 hb_ptr->setTimestampLastUsed();
                 ret = 0;
@@ -620,7 +621,7 @@ int HarqPoolManager::bucketAllocateBuffer(HarqBuffer ** hb_ptr, size_t buf_size,
             /* Claim the idle buffer under its bucket-entry lock. getBuffer() dropped that lock: meanwhile another setup may
                have orphaned the buffer, and its own slot then returns it to the pool. Only a buffer that is still in the
                bucket, not orphaned and still idle may be reused; otherwise look the key up again. */
-            if(hb_bucket_list[rnti%MAX_BUCKET_ENTRY]->claimIdleBuffer(*hb_ptr, rnti, harq_pid) != 0)
+            if(hb_bucket_list[rnti%MAX_BUCKET_ENTRY]->claimIdleBuffer(*hb_ptr, rnti, harq_pid, cell_id) != 0)
             {
                 NVLOGI_FMT(TAG, "SFN {}.{}: hqbuf rnti {} hpid {} cell_id {} left the bucket or was taken before reuse; looking it up again",
                     sfn, slot, rnti, harq_pid, cell_id);
