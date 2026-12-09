@@ -326,6 +326,16 @@ public:
     }
 
     /**
+     * @brief Set the in-use flag only if it is clear
+     *
+     * @return true if this call set it (only one of concurrent callers gets true)
+     */
+    bool trySetInUse() {
+        bool expected = false;
+        return in_use.compare_exchange_strong(expected, true);
+    }
+
+    /**
      * @brief Check if buffer is in use
      *
      * @return true if buffer is currently in use, false otherwise
@@ -525,13 +535,13 @@ public:
     /**
      * @brief Claim an idle HARQ buffer found by getBuffer() for reuse
      *
-     * Under the entry lock of (rnti, harq_pid): if the buffer is still in the bucket (so not orphaned), set it in use
-     * with a fresh timestamp.
+     * Under the entry lock of (rnti, harq_pid): if the buffer is still in the bucket (so not orphaned) and idle, set it
+     * in use (idle -> in-use transition only) with a fresh timestamp.
      *
      * @param hb_ptr - HARQ buffer pointer found by getBuffer(rnti, harq_pid, ...)
      * @param rnti - RNTI that was searched
      * @param harq_pid - HARQ process ID that was searched
-     * @return 0 if claimed, -1 if no longer in the bucket
+     * @return 0 if claimed, -1 if no longer in the bucket or no longer idle
      */
     int claimIdleBuffer(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid);
 

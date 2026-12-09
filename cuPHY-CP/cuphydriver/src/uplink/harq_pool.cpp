@@ -334,12 +334,12 @@ int HarqBucket::claimIdleBuffer(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t har
     {
         if(bucket_map[r_index][harq_pid].hb_rnti_v[k] == hb_ptr)
         {
-            // orphanIfStale() unlinks and marks under this lock, so a buffer still found here is not orphaned. Mark it in
-            // use with a fresh timestamp before the lock drops: orphanIfStale() then never takes it.
-            if(!hb_ptr->isOrphaned())
+            // orphanIfStale() unlinks and marks under this lock, so a buffer still found here is not orphaned. Take it only
+            // on the idle -> in-use transition: a second claimer, or a buffer recycled into this row (HarqPool::pullBuffer
+            // sets in_use before the insert), fails here. The fresh timestamp keeps orphanIfStale() off a claimed buffer.
+            if(!hb_ptr->isOrphaned() && hb_ptr->trySetInUse())
             {
                 hb_ptr->setTimestampLastUsed();
-                hb_ptr->setInUse();
                 ret = 0;
             }
             break;
@@ -600,8 +600,9 @@ int HarqPoolManager::bucketAllocateBuffer(HarqBuffer ** hb_ptr, size_t buf_size,
                     sfn, slot, rnti, harq_pid, cell_id, info.sfn, info.slot, info.age_ms, n);
                 // The orphan is never freed from here: only a release by its own slot returns it to the pool. A setup
                 // that already copied the pointer out of the bucket can't reuse it: claimIdleBuffer() no longer finds it.
-                // If the slot finished with it between the check above and the mark (keep path: unsetInUse, then
-                // releaseIfOrphaned), the buffer stays out of the pool: one leaked buffer.
+                // One order leaks it: orphanIfStale() reads in_use == true, then the slot's keep path stores
+                // in_use = false and reads the mark before it is set (releaseIfOrphaned does nothing), then the mark is
+                // set. Nothing returns that buffer to the pool: one leaked buffer, never a second owner.
             }
             else
             {
@@ -618,10 +619,10 @@ int HarqPoolManager::bucketAllocateBuffer(HarqBuffer ** hb_ptr, size_t buf_size,
         {
             /* Claim the idle buffer under its bucket-entry lock. getBuffer() dropped that lock: meanwhile another setup may
                have orphaned the buffer, and its own slot then returns it to the pool. Only a buffer that is still in the
-               bucket and not orphaned may be reused; otherwise look the key up again. */
+               bucket, not orphaned and still idle may be reused; otherwise look the key up again. */
             if(hb_bucket_list[rnti%MAX_BUCKET_ENTRY]->claimIdleBuffer(*hb_ptr, rnti, harq_pid) != 0)
             {
-                NVLOGI_FMT(TAG, "SFN {}.{}: hqbuf rnti {} hpid {} cell_id {} left the bucket before reuse; looking it up again",
+                NVLOGI_FMT(TAG, "SFN {}.{}: hqbuf rnti {} hpid {} cell_id {} left the bucket or was taken before reuse; looking it up again",
                     sfn, slot, rnti, harq_pid, cell_id);
                 (*hb_ptr) = nullptr;
                 return bucketAllocateBuffer(hb_ptr, buf_size, rnti, harq_pid, ndi, cell_id, is_bundled_pdu, pusch_aggr_factor, sfn, slot);
