@@ -42,8 +42,8 @@ static constexpr uint32_t HARQ_CLEANUP_HYSTERESIS = 5;          ///< Hysteresis 
 /// slot that schedules that (rnti, hpid), until a restart. Normal PUSCH processing, a TTI bundle included, takes a few
 /// ms, and the MAC schedules an (rnti, hpid) again only after its CRC or a HARQ timeout. Every ms past that fails the
 /// whole cell group's PUSCH in the slots that schedule the key: with 1 s, a 10 ms fronthaul cut left ~1 s of failed
-/// PUSCH setups behind it. An orphan is never reused while in use, so a slot parked longer (the UL3 park rule
-/// waits up to 500 ms) still completes safely into it; only its HARQ soft bits are lost.
+/// PUSCH setups behind it. An orphan is never reused while in use, so a slot still waiting longer (UL3's 10 ms
+/// threshold only logs, it does not end the wait) still completes safely into it; only its HARQ soft bits are lost.
 static constexpr int64_t HQBUF_STALE_IN_USE_NS = 50000000LL;
 
 // #define DEBUG_HARQ_POOL
