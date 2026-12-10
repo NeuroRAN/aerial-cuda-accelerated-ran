@@ -290,7 +290,30 @@ public:
      * @return 0 on success, -1 on timeout (GENERIC_WAIT_THRESHOLD_NS * 2)
      */
     int                 waitSlotEndTask(int num_tasks);
-    
+
+    /**
+     * @brief Hand the release of this slot map to the last UL task that ends.
+     *
+     * Used when waitSlotEndTask() timed out. A UL task still queued for this
+     * slot (workers never drop tasks) would otherwise run on the slot map after
+     * it is released and reused, and its addSlotEndTask() would count towards
+     * the next slot. addSlotEndTask() performs the release once @p num_tasks
+     * tasks have ended.
+     *
+     * @return true if every task has already ended; the caller releases now.
+     */
+    bool                deferRelease(int num_tasks, int num_cells);
+
+    /**
+     * @brief Release a deferred slot map whose remaining tasks never ended.
+     *
+     * Backstop for a task path that returns without addSlotEndTask(): without
+     * it the slot map and its PUSCH/PRACH objects would stay held forever.
+     *
+     * @return true if this call released the slot map.
+     */
+    bool                releaseIfDeferredStale(uint64_t now_ns, uint64_t max_age_ns);
+
     /**
      * @brief Adds a cell and its input buffers to the aggregated slot.
      *
@@ -575,7 +598,10 @@ private:
     uint8_t                                                  isEarlyHarqPresent;          ///< Flag: early HARQ present in this slot (1=yes, 0=no)
     uint8_t                                                  isEarlySchCbDecodePresent;   ///< Flag: early SCH codeblock decoding present in this slot (1=yes, 0=no)
     uint8_t                                                  isFrontLoadedDmrsPresent;    ///< Flag: front-loaded DMRS present in this slot (1=yes, 0=no)
-    
+    std::atomic<int>                                         deferred_release_tasks{-1};  ///< addSlotEndTask() target for a deferred release, -1 if none
+    std::atomic<int>                                         deferred_release_cells{0};   ///< num_cells argument for the deferred release
+    std::atomic<uint64_t>                                    deferred_release_ns{0};      ///< When the release was deferred (Time::nowNs)
+
 };
 
 #endif

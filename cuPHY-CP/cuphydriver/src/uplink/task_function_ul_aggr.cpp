@@ -146,6 +146,33 @@ exit_error:
     return -1;
 }
 
+// The 1 ms launch wait used to goto error_next and EXIT_L1. A late or skipped
+// launch drops this slot: exit 4 on the idle stream when no GPU launch owns it,
+// or the GPU budget when one does. A launch that arrives inside that budget
+// keeps its IQ. error_next stays for real CUDA and FH failures.
+static void note_late_order_launch(PhyDriverCtx* pdctx, OrderEntity* oentity, SlotMapUl* slot_map)
+{
+    PhyPuschAggr* pusch = slot_map->aggr_pusch;
+    uint32_t* sym = (pusch == nullptr) ? nullptr : pusch->getSymOrderSigDoneGpuFlag(0);
+    cudaStream_t idle = pdctx->getOrderSkipStream();
+    const bool cpu_completed = oentity->completeOrderOnCpu(idle, sym);
+    bool launched = false;
+    if(!cpu_completed)
+    {
+        uint32_t budget = pdctx->getUlOrderTimeoutGPU();
+        if(budget == 0)
+            budget = 8000000u;
+        launched = (oentity->waitOrderLaunched(static_cast<int>(budget)) == 0);
+        if(!launched)
+        {
+            NVLOGW_FMT(TAG, "order launch missed Map {}, dropping slot", slot_map->getId());
+            oentity->publishOrderTimeout(idle, sym);
+        }
+    }
+    if(pusch != nullptr && !launched)
+        pusch->setWorkCancelFlag(true);
+}
+
 int task_work_function_ul_aggr_1_pucch_pusch(Worker* worker, void* param, int first_cell, int num_cells, int num_ul_tasks) {
     auto ctx = makeInstrumentationContextUL(param, worker);
     TaskInstrumentation ti(ctx, "UL Task PUCCH and PUSCH", 20);
@@ -288,11 +315,10 @@ int task_work_function_ul_aggr_1_pucch_pusch(Worker* worker, void* param, int fi
     ti.add("Wait for Order Launch");
     if(!oentity->getOrderLaunchedStatus()){
         if(oentity->waitOrderLaunched(1*NS_X_MS))
-        {
-            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: waitOrderLaunched returned error for Map {}",__func__,slot_map->getId());
-            goto error_next;
-        }
+            note_late_order_launch(pdctx, oentity, slot_map);
     }
+    if(oentity->orderCompletedOnCpu() && slot_map->aggr_pusch != nullptr)
+        slot_map->aggr_pusch->setWorkCancelFlag(true);
 
     ti.add("PUSCH Stream Wait");
     if(pusch != nullptr) {
@@ -648,11 +674,10 @@ int task_work_function_ul_aggr_1_pusch(Worker* worker, void* param, int first_ce
             ti.add("Wait for Order Launch");
             if(!oentity->getOrderLaunchedStatus()){
                 if(oentity->waitOrderLaunched(1*NS_X_MS))
-                {
-                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: waitOrderLaunched returned error for Map {}",__func__,slot_map->getId());
-                    goto error_next;
-                }
+                    note_late_order_launch(pdctx, oentity, slot_map);
             }
+            if(oentity->orderCompletedOnCpu() && slot_map->aggr_pusch != nullptr)
+                slot_map->aggr_pusch->setWorkCancelFlag(true);
 
             ti.add("Wait To Start GPU");
             // Wait on Order kernel completion when PUSCH has no subslot work.
@@ -903,11 +928,10 @@ int task_work_function_ul_aggr_1_pucch(Worker* worker, void* param, int first_ce
             ti.add("Wait for Order Launch");
             if(!oentity->getOrderLaunchedStatus()){
                 if(oentity->waitOrderLaunched(1*NS_X_MS))
-                {
-                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: waitOrderLaunched returned error for Map {}",__func__,slot_map->getId());
-                    goto error_next;
-                }
+                    note_late_order_launch(pdctx, oentity, slot_map);
             }
+            if(oentity->orderCompletedOnCpu() && slot_map->aggr_pusch != nullptr)
+                slot_map->aggr_pusch->setWorkCancelFlag(true);
             ti.add("Wait To Start GPU");
             oentity = slot_map->aggr_order_entity;
             pucch->waitToStartGPUEvent(oentity->getRunCompletionEvt(), stream);
@@ -1084,11 +1108,10 @@ int task_work_function_ul_aggr_1_prach(Worker* worker, void* param, int first_ce
             ti.add("Wait for Order Launch");
             if(!oentity->getOrderLaunchedStatus()){
                 if(oentity->waitOrderLaunched(1*NS_X_MS))
-                {
-                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: waitOrderLaunched returned error for Map {}",__func__,slot_map->getId());
-                    goto error_next;
-                }
+                    note_late_order_launch(pdctx, oentity, slot_map);
             }
+            if(oentity->orderCompletedOnCpu() && slot_map->aggr_pusch != nullptr)
+                slot_map->aggr_pusch->setWorkCancelFlag(true);
             ti.add("Wait To Start GPU");
             oentity = slot_map->aggr_order_entity;
             prach->waitToStartGPUEvent(oentity->getRunCompletionEvt(), stream);
@@ -1724,6 +1747,19 @@ int task_work_function_ul_aggr_3_early_uci_ind(Worker* worker, void* param,int f
     return -1;
 }
 
+// The order task did not launch a kernel for this slot. Publish the PUSCH /
+// PUCCH / PRACH order as an RX timeout on the CPU so AGGR 3 can finish the slot.
+// completeOrderOnCpu CASes the launch state from Pending, so it does nothing if
+// a GPU launch already owns the slot and blocks any later launch for it.
+static void skipOrderOnCpu(PhyDriverCtx* pdctx, SlotMapUl* slot_map, PhyPuschAggr* pusch, int isSrs)
+{
+    OrderEntity* oe = slot_map->aggr_order_entity;
+    if(isSrs != 0 || oe == nullptr)
+        return;
+    if(oe->completeOrderOnCpu(pdctx->getOrderSkipStream(), pusch ? pusch->getSymOrderSigDoneGpuFlag(0) : nullptr))
+        NVLOGW_FMT(TAG, "Slot Map {} order kernel not launched; order completed on CPU as RX timeout", slot_map->getId());
+}
+
 int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void* param, int first_cell, int ok_task_num,int isSrs)
 {
     char name[64];
@@ -1785,6 +1821,10 @@ int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void* param, int fi
     {
         NVLOGW_FMT(TAG,"task_work_function_ul_aggr_1_orderKernel timeout waiting for ULC Tasks, Slot Map {}",slot_map->getId());
 
+        // AGGR 3 may already be past its own ULC wait and abort check, waiting
+        // on this order. No kernel will be launched, so publish the RX timeout
+        // on the CPU; otherwise that AGGR 3 spins on a worker forever.
+        skipOrderOnCpu(pdctx, slot_map, pusch, isSrs);
         slot_map->addSlotEndTask();
 
         ti.add("End Task");
@@ -1798,6 +1838,7 @@ int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void* param, int fi
     {
         NVLOGW_FMT(TAG,"task_work_function_ul_aggr_1_orderKernel Task aborted for Slot Map {}",slot_map->getId());
 
+        skipOrderOnCpu(pdctx, slot_map, pusch, isSrs);
         slot_map->addSlotEndTask();
 
         ti.add("End Task");
@@ -1954,7 +1995,35 @@ int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void* param, int fi
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         oentity     = slot_map->aggr_order_entity;
         slot_map->timings.start_t_ul_order_cuda = Time::nowNs();
-        oentity->runOrder(slot_oran_ind,
+        // One no-packet kernel is enough. The tracked entity is the oldest
+        // launch still in flight; its age decides the skip.
+        static std::atomic<OrderEntity*> silent_inflight{nullptr};
+        OrderEntity* tracked = silent_inflight.load(std::memory_order_acquire);
+        if(tracked != nullptr && tracked->previousKernelRetired())
+        {
+            silent_inflight.compare_exchange_strong(tracked, nullptr, std::memory_order_acq_rel);
+            tracked = nullptr;
+        }
+        bool skip_silent_order = false;
+        if(tracked != nullptr)
+        {
+            // Healthy kernels return inside a slot, so a 1 ms overlap still
+            // launches. A kernel still running after that is the no-packet
+            // case: another launch would hold an aggr PUSCH object until
+            // AGGR 3, and that pool is what enters L1_RECOVERY.
+            const uint64_t launched_ns = tracked->getOrderLaunchedNs();
+            const uint64_t now_ns = static_cast<uint64_t>(Time::nowNs().count());
+            if(launched_ns != 0 && now_ns - launched_ns >= static_cast<uint64_t>(NS_X_MS))
+                skip_silent_order = true;
+        }
+        uint32_t* sym_sig = (pusch == nullptr) ? nullptr : pusch->getSymOrderSigDoneGpuFlag(0);
+        if(skip_silent_order)
+        {
+            oentity->completeOrderOnCpu(pdctx->getOrderSkipStream(), sym_sig);
+        }
+        else
+        {
+        int order_rc = oentity->runOrder(slot_oran_ind,
                         numPrbPuschPucch, //FIXME: this should be numPrbPusch + numPrbPucch
                         buf_st_1,
                         buf_pcap_capture,
@@ -1983,6 +2052,11 @@ int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void* param, int fi
                         pusch_prb_symbol_map,
                         num_order_cells_sym_mask_arr,pusch_prb_non_zero,(uint32_t)slot_map->getId()
         );
+        if(order_rc != 0)
+            oentity->completeOrderOnCpu(pdctx->getOrderSkipStream(), sym_sig);
+        else if(tracked == nullptr)
+            silent_inflight.store(oentity, std::memory_order_release);
+        }
         slot_map->timings.end_t_ul_order_cuda = Time::nowNs();
     }
 
@@ -2231,16 +2305,19 @@ int task_work_function_ul_aggr_2(Worker* worker, void* param, int first_cell, in
     }
     POP_RANGE_PHYDRV
 
-    slot_map->addSlotEndTask();
-
     start_t_3 = Time::nowNs();
 
+    // Unlock before addSlotEndTask(): that call can run a deferred release of
+    // this slot map, after which the map must not be touched.
     ti.add("Unlock Next Task");
     if(slot_map->unlockNextTask(task_num, num_cells) == false)
     {
         NVLOGE(TAG, AERIAL_CUPHYDRV_API_EVENT, "Task %d can't activate the next one\n", task_num );
+        slot_map->addSlotEndTask();
         return -1;
     }
+
+    slot_map->addSlotEndTask();
 
     ti.add("End Task");
 
@@ -2303,7 +2380,23 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
     uint8_t isWaitFullSlotComplete=0;
 
     t_ns timeout_thresh_t(10*NS_X_MS); //10ms wait on the UL cuPHY pipelines
-    t_ns order_wait_thresh_t(2*NS_X_MS); //1ms wait on the order kernel
+    // Log threshold only. The order kernel's absolute deadline is
+    // ul_order_timeout_gpu_ns from kernel entry, and this wait must not call
+    // setWorkCancelFlag: that byte is read by a PUSCH graph that is already
+    // running. Cancel happens after checkOrderCPU, once the kernel has returned.
+    // gpu_init_comms_via_cpu may only raise the log threshold.
+    const uint64_t order_may_write_ns =
+        static_cast<uint64_t>(pdctx->getUlOrderTimeoutGPU()) +
+        static_cast<uint64_t>(pdctx->getUlOrderTimeoutFirstPktGPU());
+    uint64_t order_wait_ns = std::max<uint64_t>(2ULL * NS_X_MS, order_may_write_ns + NS_X_MS);
+    if(pdctx->get_enable_srs())
+    {
+        const uint64_t srs_may_write_ns =
+            static_cast<uint64_t>(pdctx->getUlOrderTimeoutGPUSrs()) +
+            static_cast<uint64_t>(pdctx->getUlOrderTimeoutFirstPktGPUSrs());
+        order_wait_ns = std::max(order_wait_ns, srs_may_write_ns + NS_X_MS);
+    }
+    t_ns order_wait_thresh_t(order_wait_ns);
     t_ns start_t;
     int                                                                          printed  = 0;
     t_ms                                                                         thresholdms_t(1);
@@ -2335,6 +2428,7 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
     sfn = slot_map->getSlot3GPP().sfn_;
     slot = slot_map->getSlot3GPP().slot_;
     bool log_once = false;
+    bool order_cpu_published = false;
     bool pusch_reorder_kernel_timeout_state = false;
     bool pusch_terminating_state = false;
     std::optional<CuphyCuptiScopedExternalId> cuphy_cupti_scoped_external_id;
@@ -2413,9 +2507,20 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
     }
 
 
-    if(pdctx->gpuCommEnabledViaCpu())
+    if(pdctx->gpuCommEnabledViaCpu() && order_wait_thresh_t < t_ns(6*NS_X_MS))
     {
         order_wait_thresh_t = t_ns(6*NS_X_MS);
+    }
+    {
+        static bool logged_order_wait = false;
+        if(!logged_order_wait)
+        {
+            logged_order_wait = true;
+            NVLOGC_FMT(TAG, "AGGR3 order-kernel CPU wait {} ns (gpu timeout {} ns, first-pkt {} ns)",
+                       order_wait_thresh_t.count(),
+                       pdctx->getUlOrderTimeoutGPU(),
+                       pdctx->getUlOrderTimeoutFirstPktGPU());
+        }
     }
     
     if(!en_orderKernel_tb)
@@ -2472,16 +2577,19 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
                         continue;
                     }
                     cell_ptr->updateMetric(CellMetric::kUlSlotsTotal, 1);
-                    if(oentity->getOrderExitCondition(ii)!=ORDER_KERNEL_EXIT_PRB && cell_ptr->getPuschDynPrmIndex(slot) != -1)
+                    // Slots without PUSCH still wait for the order kernel. Only use the
+                    // per-cell PUSCH index when this slot has a PUSCH channel.
+                    const int pusch_dyn_index = pusch ? cell_ptr->getPuschDynPrmIndex(slot) : -1;
+                    if(oentity->getOrderExitCondition(ii)!=ORDER_KERNEL_EXIT_PRB && pusch_dyn_index != -1)
                     {
-                        cell_timeout_list[cell_ptr->getPuschDynPrmIndex(slot)]=oentity->getOrderExitCondition(ii);
+                        cell_timeout_list[pusch_dyn_index]=oentity->getOrderExitCondition(ii);
                         if(pusch->getSetupStatus() == CH_SETUP_DONE_NO_ERROR && pusch->getRunStatus() == CH_RUN_DONE_NO_ERROR)
                         {
                             pusch_terminating_state = true;
                             pusch->setWorkCancelFlag();
                         }
                         NVLOGE_FMT(TAG, AERIAL_CUPHY_API_EVENT, "SFN {}.{} Slot Map {} Order kernel timeout error (exit condition {}) for cell index {} Dyn index {}! {}",
-                                sfn, slot, slot_map->getId(), oentity->getOrderExitCondition(ii), ii, cell_ptr->getPuschDynPrmIndex(slot),
+                                sfn, slot, slot_map->getId(), oentity->getOrderExitCondition(ii), ii, pusch_dyn_index,
                                 pusch_terminating_state ? "Attempting PUSCH pipeline termination" : "Not attempting PUSCH pipeline termination due to PUSCH cuPHY setup and/or channel error");
                         ok_timeout = true;
                         cell_error_list[cell_error_count++]=cell_ptr->getIdx();
@@ -2494,7 +2602,7 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
                             uint32_t ok_timeout = cell_ptr->num_consecutive_ok_timeout.load();
                             if(ok_timeout >= pdctx->getAggr_obj_non_avail_th()/2)
                             {
-                                NVLOGE_FMT(TAG,AERIAL_CUPHY_API_EVENT,"SFN {}.{} Slot Map {} cell index {} Dyn index {} setting as unhealthy!",sfn,slot,slot_map->getId(),ii,cell_ptr->getPuschDynPrmIndex(slot));
+                                NVLOGE_FMT(TAG,AERIAL_CUPHY_API_EVENT,"SFN {}.{} Slot Map {} cell index {} Dyn index {} setting as unhealthy!",sfn,slot,slot_map->getId(),ii,pusch_dyn_index);
                                 cell_ptr->setUnhealthy();
                             }
                         }
@@ -2503,26 +2611,30 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
                             cell_ptr->num_consecutive_ok_timeout = 0;
                             if(cell_ptr->isHealthy() == false)
                             {
-                                if(ulbuf_st1 && cell_ptr->getPuschDynPrmIndex(slot) != -1)
+                                if(ulbuf_st1 && pusch_dyn_index != -1)
                                 {
                                     // If cell was marked as unhealthty, order kernel did not wait for UL traffic on this cell and exited early with ORDER_KERNEL_EXIT_PRB to avoid
                                     // impacing other cells. However, we need to mark the tbCrc for this cell as CRC_FAIL. Hence set the error condition for this cell in cell_timeout_list
-                                    cell_timeout_list[cell_ptr->getPuschDynPrmIndex(slot)]=ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT;
+                                    cell_timeout_list[pusch_dyn_index]=ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT;
                                     NVLOGI_FMT(TAG, "SFN {}.{} Slot Map {} cell index {} Dyn index {} add to cell_timeout error_code={}",
-                                        sfn,slot,slot_map->getId(),ii,cell_ptr->getPuschDynPrmIndex(slot), +ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT);
+                                        sfn,slot,slot_map->getId(),ii,pusch_dyn_index, +ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT);
                                     if(ok_timeout == false)
                                         cell_error_list[cell_error_count++]=cell_ptr->getIdx();
                                 }
                                 uint32_t unhealthy_slots = cell_ptr->num_consecutive_unhealthy_slots.load();
                                 if(unhealthy_slots >= pdctx->get_max_ru_unhealthy_slots())
                                 {
-                                    NVLOGE_FMT(TAG,AERIAL_CUPHY_API_EVENT,"SFN {}.{} Slot Map {} cell index {} Dyn index {} setting as healthy!",sfn,slot,slot_map->getId(),ii,cell_ptr->getPuschDynPrmIndex(slot));
+                                    NVLOGE_FMT(TAG,AERIAL_CUPHY_API_EVENT,"SFN {}.{} Slot Map {} cell index {} Dyn index {} setting as healthy!",sfn,slot,slot_map->getId(),ii,pusch_dyn_index);
                                     cell_ptr->setHealthy();
                                     cell_ptr->num_consecutive_unhealthy_slots = 0;
                                 }
                             }
                         }
                     }
+                    // Order kernel and its write kernel have retired. Zero timed-out
+                    // IQ on the order stream so the memset cannot overlap that kernel.
+                    if(oentity->getOrderExitCondition(ii) != ORDER_KERNEL_EXIT_PRB && ulbuf_st1)
+                        ulbuf_st1->cleanup(pdctx->getUlOrderStreamPd());
                 }
             }
         }
@@ -2720,16 +2832,35 @@ int task_work_function_ul_aggr_3(Worker* worker, void* param, int first_cell, in
                     order_waiter.getState(), order_waiter_srs.getState(),
                     pusch_waiter.getState(),pucch_waiter.getState(),prach_waiter.getState(),srs_waiter.getState(),ulbfw_waiter.getState()); */
         
-        //Attempt pusch pipeline termination if order kernel is still waiting more than 2ms from the start of the task 3 
-        //And if early work termination is enabled.
+        // The order kernel is still in this launch. Do not set the PUSCH cancel
+        // byte here; that graph is already running, and the first cell to time
+        // out must not make it consume the other cells' IQ. Cancel only after
+        // checkOrderCPU reports the kernel has returned.
+        // An order that is still Pending after the CPU order budget was never
+        // launched: its order task was skipped (abort or ULC timeout after this
+        // task entered the loop) or has not found a free UL worker, which this
+        // task and the other spinning AGGR 3 tasks are holding. Nothing is on
+        // the GPU for it, so publish the RX timeout on the CPU and let the slot
+        // finish as missing IQ. The CAS fails when runOrder owns the slot (the
+        // kernel then ends within ul_order_timeout_gpu_ns) and makes any later
+        // runOrder for this slot return EBUSY, so no kernel starts under the
+        // release below.
+        if(oentity && order_waiter.stillWaiting() && (pusch || pucch || prach) &&
+           (Time::nowNs() - start_t).count() > static_cast<int64_t>(pdctx->getUlOrderTimeoutCPU()))
+        {
+            if(oentity->completeOrderOnCpu(pdctx->getOrderSkipStream(), pusch ? pusch->getSymOrderSigDoneGpuFlag(0) : nullptr) &&
+               !order_cpu_published)
+            {
+                order_cpu_published = true;
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                           "SFN {}.{} Slot Map {} order kernel never launched after {} ns; completed the order on the CPU as RX timeout",
+                           sfn, slot, slot_map->getId(), pdctx->getUlOrderTimeoutCPU());
+            }
+        }
+
         if((order_waiter.stillWaiting())&&(Time::nowNs() - start_t > order_wait_thresh_t) && pusch)
         {
             bool terminate_pusch = false;
-            if(pusch->getSetupStatus() == CH_SETUP_DONE_NO_ERROR && pusch->getRunStatus() == CH_RUN_DONE_NO_ERROR)
-            {
-                terminate_pusch = true;
-                pusch->setWorkCancelFlag();
-            }
 
             // Print ERR log only when PUSCH timeout state changes or when terminating state changes
             if (pusch_reorder_kernel_timeout_state != true || pusch_terminating_state != terminate_pusch)
@@ -2793,10 +2924,9 @@ Example output log (last entry for 100K slots):
                         +pusch_waiter.getState(), +pucch_waiter.getState(), +prach_waiter.getState(), +srs_waiter.getState());
                 log_once = true;
             }
-            /* Do not exit the while(still_waiting) loop. Need to keep spinning here to avoid freeing the slot map and other resources within the slot map while L1 is in recovery.
-            If this while loop does not exit before the L1 recovery ends, then L1_Recovery will trigger a EXIT_L1
-            If while loop exits during the L1 recovery, then the GPU process would have completed and the slotmap is correctly freed.*/
-            ENTER_L1_RECOVERY();
+            /* Do not exit the while(still_waiting) loop. A silent order kernel is still
+            inside ul_order_timeout_gpu_ns, and freeing this slot map under it is the
+            warp store. Entering recovery here starts the 320-slot cap, so do not. */
         }
         //std::this_thread::sleep_for(std::chrono::microseconds(20); //FIXME could consider adding a delay here to avoid doing back to back event queries for large durations (e.g., even 1ms)
     } while(still_waiting);
@@ -2818,8 +2948,10 @@ Example output log (last entry for 100K slots):
     if(!srs || pdctx->get_ru_type_for_srs_proc() == SINGLE_SECT_MODE)
     {
         ti.add("Wait Slot End Task");
+        bool ul_tasks_pending = false;
         if(slot_map->waitSlotEndTask(num_ul_tasks) < 0)
         {
+            ul_tasks_pending = true;
             NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "waitSlotEnd returned error Map {} target={}",
                        slot_map->getId(), num_ul_tasks);
             if(pdctx->getUlCb(ul_cb))
@@ -2829,9 +2961,49 @@ Example output log (last entry for 100K slots):
             }
         }
 
+        // cleanup() writes ORDER_KERNEL_RUNNING back over exit_cond and the next
+        // runOrder() memsets the pinned start_cuphy_d array. The order kernel
+        // reloads that pointer in its epilogue; releasing while it is still
+        // running is the warp MMU fault at that store.
+        if(oentity && oentity->checkOrderCPU(false) == 0)
+        {
+            // A silent RU runs each order kernel for ul_order_timeout_gpu_ns
+            // (4 ms) on one stream. The slot pipeline can already have one
+            // kernel per OrderEntity queued, so the newest finishes after
+            // ORDER_ENTITY_NUM * 4 ms. Returning here without release() leaks
+            // the aggr PUSCH object; eight of those empty the pool and the
+            // 320-slot cap then exits. Wait that queue out, then release.
+            const t_ns recycle_deadline = Time::nowNs() + t_ns((ORDER_ENTITY_NUM * 4 + 8) * NS_X_MS);
+            while(oentity->checkOrderCPU(false) == 0 && Time::nowNs() < recycle_deadline) {}
+            if(oentity->checkOrderCPU(false) == 0)
+            {
+                // The CPU flag is still clear. Fall through to SlotMapUl::release,
+                // which frees PUSCH and the other UL objects. cleanup() and
+                // release() on the order entity query end_order and, while that
+                // event is not ready, skip the host stores, the entity memset,
+                // and active=false. Do not enter recovery for this wait.
+                NVLOGW_FMT(TAG,
+                           "SFN {}.{} Slot Map {} order kernel still running after {} ms; releasing UL objects, order entity waits for end_order",
+                           sfn, slot, slot_map->getId(), (ORDER_ENTITY_NUM * 4 + 8));
+            }
+        }
+
         ti.add("Slot Map Release");
         PUSH_RANGE_PHYDRV("UL CLEAN", 1);
-        if(ret_task==-1)
+        // A UL task of this slot is still queued (for example an order task
+        // that could not get a worker). Releasing now would let it run on the
+        // reused slot map and count as an ended task of the next slot, so the
+        // last task to end performs the release instead.
+        // Abort first: the queued tasks then take their aborted early return
+        // (no GPU launch; the order task completes the order on the CPU)
+        // instead of launching work on objects the deferred release frees.
+        if(ul_tasks_pending)
+            slot_map->abortTasks();
+        if(ul_tasks_pending && !slot_map->deferRelease(num_ul_tasks, num_cells))
+        {
+            NVLOGW_FMT(TAG, "SFN {}.{} Slot Map {} release deferred to the last UL task", sfn, slot, slot_map->getId());
+        }
+        else if(ret_task==-1 || ul_tasks_pending)
             slot_map->release(num_cells,false);
         else
             slot_map->release(num_cells,true);
@@ -3020,8 +3192,11 @@ cleanup:
     slot_map->addSlotEndTask();
 
     ti.add("Wait Slot End Task");
+    {
+    bool ul_tasks_pending = false;
     if(slot_map->waitSlotEndTask(num_ul_tasks) < 0)
     {
+        ul_tasks_pending = true;
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "waitSlotEnd returned error");
         if(pdctx->getUlCb(ul_cb))
         {
@@ -3032,11 +3207,17 @@ cleanup:
 
     ti.add("Slot Map Release");
     PUSH_RANGE_PHYDRV("UL CLEAN", 1);
-    if(ret_task==-1)
+    // Same as AGGR 3: a still-queued UL task must not run on a reused slot map.
+    if(ul_tasks_pending)
+        slot_map->abortTasks();
+    if(ul_tasks_pending && !slot_map->deferRelease(num_ul_tasks, num_cells))
+        NVLOGW_FMT(TAG, "Slot Map {} SRS release deferred to the last UL task", slot_map->getId());
+    else if(ret_task==-1 || ul_tasks_pending)
         slot_map->release(num_cells,false);
     else
         slot_map->release(num_cells,true);
-    POP_RANGE_PHYDRV    
+    POP_RANGE_PHYDRV
+    }
 
     ti.add("End Task");
 

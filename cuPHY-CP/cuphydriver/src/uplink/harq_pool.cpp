@@ -258,6 +258,99 @@ int HarqBucket::getBuffer(HarqBuffer ** hb_ptr, uint32_t rnti, uint32_t harq_pid
     return 0;
 }
 
+// Release this exact buffer from bucket_map
+int HarqBucket::pullBuffer(HarqBuffer * hb_ptr) {
+    if(hb_ptr == nullptr)
+        return EINVAL;
+    const uint32_t harq_pid = hb_ptr->getHarqPid();
+    if(harq_pid >= MAX_HARQ_PID)
+        return EINVAL;
+    const int r_index = (hb_ptr->getRnti()%256)/MAX_BUCKET_ENTRY;
+    bool found = false;
+
+    bucket_map[r_index][harq_pid].mlock.lock();
+    for(int k=0; k<MAX_BUCKET_MAP_ENTRIES; k++)
+    {
+        if(bucket_map[r_index][harq_pid].hb_rnti_v[k] == hb_ptr)
+        {
+            bucket_map[r_index][harq_pid].hb_rnti_v[k] = nullptr;
+            found = true;
+            break;
+        }
+    }
+    bucket_map[r_index][harq_pid].mlock.unlock();
+
+    return found ? 0 : -1;
+}
+
+int HarqBucket::orphanIfStale(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, t_ns now, int64_t stale_ns, HqbufStaleInfo & info) {
+    if(hb_ptr == nullptr)
+        return EINVAL;
+    if(harq_pid >= MAX_HARQ_PID)
+        return EINVAL;
+    // The row comes from the key the caller searched, not from the buffer's own fields (a concurrent release and
+    // reuse rewrites those).
+    const int r_index = (rnti%256)/MAX_BUCKET_ENTRY;
+    int ret = -1;
+
+    bucket_map[r_index][harq_pid].mlock.lock();
+    for(int k=0; k<MAX_BUCKET_MAP_ENTRIES; k++)
+    {
+        if(bucket_map[r_index][harq_pid].hb_rnti_v[k] == hb_ptr)
+        {
+            // Check again under the entry lock. A buffer that was released and inserted again has a fresh timestamp
+            // (init() runs under this lock), and an idle one is left to the normal reuse path.
+            if(hb_ptr->isInUse() && (now - hb_ptr->getTimestampLastUsed()).count() > stale_ns)
+            {
+                // Copied for the log while the buffer is still ours to read.
+                info.sfn = hb_ptr->getSfn();
+                info.slot = hb_ptr->getSlot();
+                info.age_ms = (now - hb_ptr->getTimestampLastUsed()).count() / 1000000;
+                bucket_map[r_index][harq_pid].hb_rnti_v[k] = nullptr;
+                // Set under the entry lock: a release that then fails to find this pointer is guaranteed to see it.
+                hb_ptr->setOrphaned();
+                ret = 0;
+            }
+            else
+            {
+                ret = 1;
+            }
+            break;
+        }
+    }
+    bucket_map[r_index][harq_pid].mlock.unlock();
+
+    return ret;
+}
+
+int HarqBucket::claimIdleBuffer(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, uint64_t cell_id) {
+    if(hb_ptr == nullptr || harq_pid >= MAX_HARQ_PID)
+        return EINVAL;
+    const int r_index = (rnti%256)/MAX_BUCKET_ENTRY;
+    int ret = -1;
+
+    bucket_map[r_index][harq_pid].mlock.lock();
+    for(int k=0; k<MAX_BUCKET_MAP_ENTRIES; k++)
+    {
+        if(bucket_map[r_index][harq_pid].hb_rnti_v[k] == hb_ptr)
+        {
+            // orphanIfStale() unlinks and marks under this lock, so a buffer still found here is not orphaned. Take it only
+            // on the idle -> in-use transition: a second claimer, or a buffer recycled into this row (HarqPool::pullBuffer
+            // sets in_use before the insert), fails here. The fresh timestamp keeps orphanIfStale() off a claimed buffer.
+            if(!hb_ptr->isOrphaned() && hb_ptr->getRnti() == rnti && hb_ptr->getCellId() == cell_id &&
+               hb_ptr->trySetInUse())
+            {
+                hb_ptr->setTimestampLastUsed();
+                ret = 0;
+            }
+            break;
+        }
+    }
+    bucket_map[r_index][harq_pid].mlock.unlock();
+
+    return ret;
+}
+
 // Release a buffer, clean from bucket_map
 int HarqBucket::pullBuffer(uint32_t rnti, uint32_t harq_pid, uint64_t cell_id) {
     int r_index = (rnti%256)/MAX_BUCKET_ENTRY;
@@ -490,9 +583,53 @@ int HarqPoolManager::bucketAllocateBuffer(HarqBuffer ** hb_ptr, size_t buf_size,
         NVLOGD_FMT(TAG, "hb_bucket_list[{}] found (rnti {}, harq_pid {}) ndi == {}, tx_count = {}",
             rnti%MAX_BUCKET_ENTRY, rnti, harq_pid, *ndi,(*hb_ptr)->getTxCount());
 
+        /* A buffer in use for longer than any PUSCH takes belongs to an aborted slot that never released it. Detach it
+           (it goes back to its pool if that slot ever releases it) and give this PUSCH a fresh buffer. */
+        if((*hb_ptr)->isInUse() == true && (now - (*hb_ptr)->getTimestampLastUsed()).count() > HQBUF_STALE_IN_USE_NS)
+        {
+            HarqBuffer * stale = *hb_ptr;
+            (*hb_ptr) = nullptr;
+            HarqBucket::HqbufStaleInfo info;
+            // Check, unlink and mark orphaned in one critical section of the bucket entry. Otherwise the buffer was
+            // released meanwhile (and may already belong to someone else), or is no longer stale: never touch it here,
+            // just look the key up again.
+            const int r = hb_bucket_list[rnti%MAX_BUCKET_ENTRY]->orphanIfStale(stale, rnti, harq_pid, now, HQBUF_STALE_IN_USE_NS, info);
+            if(r == 0)
+            {
+                const uint64_t n = nof_orphaned_buffers.fetch_add(1) + 1;
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SFN {}.{}: orphaning hqbuf rnti {} hpid {} cell_id {} of SFN {}.{}, in use for {} ms (aborted slot); allocating a new one ({} orphaned so far)",
+                    sfn, slot, rnti, harq_pid, cell_id, info.sfn, info.slot, info.age_ms, n);
+                // The orphan is never freed from here: only a release by its own slot returns it to the pool. A setup
+                // that already copied the pointer out of the bucket can't reuse it: claimIdleBuffer() no longer finds it.
+                // One order leaks it: orphanIfStale() reads in_use == true, then the slot's keep path stores
+                // in_use = false and reads the mark before it is set (releaseIfOrphaned does nothing), then the mark is
+                // set. Nothing returns that buffer to the pool: one leaked buffer, never a second owner.
+            }
+            else
+            {
+                NVLOGI_FMT(TAG, "SFN {}.{}: stale hqbuf rnti {} hpid {} cell_id {} changed meanwhile ({}); looking it up again",
+                    sfn, slot, rnti, harq_pid, cell_id, r > 0 ? "no longer stale" : "released");
+            }
+            return bucketAllocateBuffer(hb_ptr, buf_size, rnti, harq_pid, ndi, cell_id, is_bundled_pdu, pusch_aggr_factor, sfn, slot);
+        }
+
         /* If the buffer was found in bucket and is still in use - means MAC reusing harq buffer while UL processing still in flight. Cannot honor
            this request as it will lead to race condition. Return failure. */
-        if((*hb_ptr)->isInUse() == true)
+        const bool in_flight = (*hb_ptr)->isInUse();
+        if(!in_flight)
+        {
+            /* Claim the idle buffer under its bucket-entry lock. getBuffer() dropped that lock: meanwhile another setup may
+               have orphaned the buffer, and its own slot then returns it to the pool. Only a buffer that is still in the
+               bucket, not orphaned and still idle may be reused; otherwise look the key up again. */
+            if(hb_bucket_list[rnti%MAX_BUCKET_ENTRY]->claimIdleBuffer(*hb_ptr, rnti, harq_pid, cell_id) != 0)
+            {
+                NVLOGI_FMT(TAG, "SFN {}.{}: hqbuf rnti {} hpid {} cell_id {} left the bucket or was taken before reuse; looking it up again",
+                    sfn, slot, rnti, harq_pid, cell_id);
+                (*hb_ptr) = nullptr;
+                return bucketAllocateBuffer(hb_ptr, buf_size, rnti, harq_pid, ndi, cell_id, is_bundled_pdu, pusch_aggr_factor, sfn, slot);
+            }
+        }
+        else
         {
             if(is_bundled_pdu && (*ndi == 0) && ((*hb_ptr)->getSize() >= buf_size))
             {
@@ -599,9 +736,18 @@ int HarqPoolManager::bucketReleaseBuffer(HarqBuffer * hb_ptr) {
     if(hb_ptr == nullptr)
         return EINVAL;
 
-    // Remove buffer from bucket
-    if(hb_bucket_list[hb_ptr->getRnti()%MAX_BUCKET_ENTRY]->pullBuffer(hb_ptr->getRnti(), hb_ptr->getHarqPid(),hb_ptr->getCellId()))
+    // An orphaned buffer has no bucket entry any more (its key now belongs to a replacement buffer): only give it back
+    // to its pool.
+    if(hb_ptr->isOrphaned())
+        return releaseOrphan(hb_ptr);
+
+    // Remove this exact buffer from its bucket
+    if(hb_bucket_list[hb_ptr->getRnti()%MAX_BUCKET_ENTRY]->pullBuffer(hb_ptr))
     {
+        // bucketAllocateBuffer() may have orphaned it after the check above. The mark is set under the bucket-entry
+        // lock that this failed pull also took, so it is visible here.
+        if(hb_ptr->isOrphaned())
+            return releaseOrphan(hb_ptr);
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SFN {}.{} buffer {} not found for rnti {} hpid {} cell_id {}",
             hb_ptr->getSfn(), hb_ptr->getSlot(), reinterpret_cast<void*>(hb_ptr), hb_ptr->getRnti(), hb_ptr->getHarqPid(), hb_ptr->getCellId());
         return -1;
@@ -621,6 +767,26 @@ int HarqPoolManager::bucketReleaseBuffer(HarqBuffer * hb_ptr) {
     }
 
     return 0;
+}
+
+int HarqPoolManager::releaseOrphan(HarqBuffer * hb_ptr) {
+    // The exchange makes a second release of the same orphan a no-op.
+    if(!hb_ptr->clearOrphaned())
+        return -1;
+    HarqPool * hb_pool = poolFind(hb_ptr->getSize());
+    if(hb_pool == nullptr || hb_pool->pushBuffer(hb_ptr))
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "could not return orphaned hqbuf {} (size {}) to its pool", reinterpret_cast<void*>(hb_ptr), hb_ptr->getSize());
+        return -1;
+    }
+    NVLOGI_FMT(TAG, "orphaned hqbuf {} returned to its pool", reinterpret_cast<void*>(hb_ptr));
+    return 0;
+}
+
+bool HarqPoolManager::releaseIfOrphaned(HarqBuffer * hb_ptr) {
+    if(hb_ptr == nullptr || !hb_ptr->isOrphaned() || hb_ptr->getRefCount() > 0)
+        return false;
+    return bucketReleaseBuffer(hb_ptr) == 0;
 }
 
 int HarqPoolManager::unsetInUse(HarqBuffer * hb_ptr) {

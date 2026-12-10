@@ -334,6 +334,7 @@ public:
     MpsCtx*             getGpuCommsCtx();
     void                setGpuCommsCtx();
     cudaStream_t        getUlOrderStreamPd();
+    cudaStream_t        getOrderSkipStream();
     cudaStream_t        getUlOrderStreamSrsPd();
     cudaStream_t*       getUlOrderStreamsPusch();
     cudaStream_t*       getUlOrderStreamsPucch();
@@ -800,6 +801,7 @@ private:
     int                                    sc_aggr_index;
 
     cudaStream_t                           stream_order_pd;
+    cudaStream_t                           order_skip_stream{};                ///< Idle UL stream for CPU-completed order slots. Never runs an order kernel.
     cudaStream_t                           aggr_stream_ulbfw;
     cudaStream_t                           stream_order_srs_pd;
     cudaStream_t                           aggr_stream_pusch[4];

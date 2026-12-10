@@ -82,6 +82,18 @@ __device__ __forceinline__ uint16_t get_eaxc_index(uint16_t* eAxC_map, int eAxC_
     return 0;
 }
 
+// Unknown eAxC. Callers that write IQ must drop the packet. Returning 0 would
+// alias the flow onto antenna 0.
+__device__ __forceinline__ uint16_t get_eaxc_index_or_miss(uint16_t* eAxC_map, int eAxC_num, uint16_t eAxC_id)
+{
+    for(int i = 0; i < eAxC_num; i++)
+    {
+        if(eAxC_map[i] == eAxC_id)
+            return static_cast<uint16_t>(i);
+    }
+    return 0xFFFF;
+}
+
 // CWE-787 mitigation for the O-RAN U-plane copy/decompress paths below.
 //
 // oran_get_offset_from_hdr() converts symbolId/startPrb (read from an untrusted
@@ -3330,6 +3342,28 @@ struct order_kernel_pkt_tracing_info {
     uint64_t** next_slot_rx_packets_ts;
 };
 
+// One CTA's timeout used to store SYM_RX_TIMEOUT on every symbol immediately.
+// PUSCH is already spinning on that array, so the store let it read every cell's
+// IQ while the other CTAs of the launch were still writing. Publish this cell's
+// bit only; SYM_RX_TIMEOUT is stored once the mask matches, same as SYM_RX_DONE.
+__device__ __forceinline__ void signal_order_cell_timeout(
+    uint32_t* sym_ord_done_mask_arr,
+    uint32_t* sym_ord_done_sig_arr,
+    const uint32_t* num_order_cells_sym_mask_arr,
+    uint32_t cell_idx_mask)
+{
+    for(uint32_t idx = 0; idx < ORAN_PUSCH_SYMBOLS_X_SLOT; idx++)
+    {
+        const uint32_t expect = num_order_cells_sym_mask_arr[idx];
+        if((expect & cell_idx_mask) == 0)
+            continue;
+        atomicOr(&sym_ord_done_mask_arr[idx], cell_idx_mask);
+        if(DOCA_GPUNETIO_VOLATILE(sym_ord_done_mask_arr[idx]) == expect &&
+           DOCA_GPUNETIO_VOLATILE(sym_ord_done_sig_arr[idx]) == (uint32_t)SYM_RX_NOT_DONE)
+            DOCA_GPUNETIO_VOLATILE(sym_ord_done_sig_arr[idx]) = (uint32_t)SYM_RX_TIMEOUT;
+    }
+}
+
 // Define launch bounds to support 2 CTAs per SM, even though we typically allocate one SM
 // per CTA. This is intended to minimize the possibility of the order kernel being SM-starved.
 // We would typically prefer to run two CTAs on a single SM rather than delay the launch of
@@ -3439,8 +3473,14 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
 {
     int cell_idx = blockIdx.x;
     uint32_t cell_idx_mask = (0x1<<cell_idx);
+    // Capture the done-flag pointer now. runOrder() memsets this pinned array
+    // on the next use of the entity; reloading it in the epilogue observed NULL
+    // (warp MMU fault, store of 1 to address 0).
+    uint32_t* start_cuphy_d_cell = *(start_cuphy_d + cell_idx);
 
     const unsigned long long kernel_start = __globaltimer();
+    // Absolute cap from kernel entry. A later recv must not move it.
+    const unsigned long long kernel_deadline = kernel_start + static_cast<unsigned long long>(timeout_no_pkt_ns);
     int prb_x_slot;
     // Restart from last semaphore item
     int sem_idx_rx = (int)(*(*(last_sem_idx_rx_h+cell_idx)));
@@ -3775,7 +3815,10 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
 
                             const uint16_t ecpri_payload_length_tmp = oran_umsg_get_ecpri_payload(pkt_thread);
                             uint8_t*       pkt_dst_buf              = pcap_buffer_cell + (offset * max_pkt_size);
-                            const uint16_t pkt_size                 = (ORAN_ETH_HDR_SIZE + sizeof(oran_ecpri_hdr) + ecpri_payload_length_tmp);
+                            uint32_t       pkt_size_u               = ORAN_ETH_HDR_SIZE + sizeof(oran_ecpri_hdr) + ecpri_payload_length_tmp;
+                            if(pkt_size_u > max_pkt_size)
+                                pkt_size_u = max_pkt_size;
+                            const uint16_t pkt_size                 = static_cast<uint16_t>(pkt_size_u);
 
                             for(uint32_t index_copy = laneId; index_copy < pkt_size; index_copy += WARP_SIZE)
                             {
@@ -3810,7 +3853,15 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                 }
 
                 const uint8_t seq_id_pkt = oran_get_sequence_id(pkt_thread);
-                const uint16_t ecpri_payload_length = oran_umsg_get_ecpri_payload(pkt_thread);
+                const uint32_t ecpri_hdr_overhead = ORAN_ETH_HDR_SIZE + sizeof(oran_ecpri_hdr);
+                const uint16_t ecpri_payload_cap = static_cast<uint16_t>(max_pkt_size > ecpri_hdr_overhead ? max_pkt_size - ecpri_hdr_overhead : 0);
+                const uint16_t claimed_ecpri = oran_umsg_get_ecpri_payload(pkt_thread);
+                // Stop at the claimed eCPRI length and at the mbuf. ru_type 1's claim
+                // is the packet; walking the whole mbuf parses the bytes after that
+                // one section and the sanity path then ERROR7s every U-plane packet.
+                const uint16_t ecpri_payload_length = (ecpri_payload_cap > 0)
+                    ? min(claimed_ecpri, ecpri_payload_cap)
+                    : claimed_ecpri;
                 int32_t full_slot_diff = calculate_slot_difference(frameId, frameId_pkt, subframeId, subframeId_pkt, slotId, slotId_pkt);
 
                 if ( full_slot_diff > 0 ) //Only keep packets that are in the future slots
@@ -3839,11 +3890,14 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                     // 4 bytes for ecpriPcid, ecprSeqid, ecpriEbit, ecpriSubSeqid
                     uint16_t current_length = 4 + sizeof(oran_umsg_iq_hdr);
                     uint16_t num_sections = 0;
-                    bool sanity_check = (current_length < ecpri_payload_length);
+                    // A short ru_type 1 claim still carries one valid section. Do not
+                    // turn that into ORDER_KERNEL_EXIT_ERROR7.
+                    bool sanity_check = (ru_type_cell == SINGLE_SECT_MODE) || (current_length < ecpri_payload_length);
                     if(ecpri_hdr_sanity_check(pkt_thread) == false)
                     {
                         printf("ERROR malformatted eCPRI header... block %d thread %d\n", blockIdx.x, threadIdx.x);
-                        //break;
+                        sanity_check = false;
+                        break;
                     }
                     const uint16_t startPRB_offset_idx_0 = 0;
                     const uint16_t startPRB_offset_idx_1 = 0;
@@ -3851,35 +3905,66 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                     const uint16_t startPRB_offset_idx_3 = 0;
                     while(current_length < ecpri_payload_length)
                     {
+                        if(laneId == 0 && __globaltimer() >= kernel_deadline)
+                            atomicCAS(exit_cond_d_cell, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_TIMEOUT_NO_PKT);
+                        // Only the absolute deadline. An EXIT_PRB cell still finishes this packet.
+                        if(DOCA_GPUNETIO_VOLATILE(*exit_cond_d_cell) == ORDER_KERNEL_EXIT_TIMEOUT_NO_PKT)
+                            break;
                         if(current_length + ORAN_IQ_UNCOMPRESSED_SECTION_OVERHEAD >= ecpri_payload_length)
                         {
-                            sanity_check = false;
+                            // Leftover bytes shorter than a section header. Stop the walk.
+                            if(ru_type_cell != SINGLE_SECT_MODE)
+                                sanity_check = false;
                             break;
                         }
 
                         uint16_t num_prb = oran_umsg_get_num_prb_from_section_buf(section_buf);
                         const uint16_t section_id = oran_umsg_get_section_id_from_section_buf(section_buf);
                         const uint16_t start_prb = oran_umsg_get_start_prb_from_section_buf(section_buf);
+                        // O-RAN numPrbu 0 means "rest of this symbol", not 273. Cap to the
+                        // buffer stride so the section cursor cannot walk off the mbuf.
+                        const uint32_t prb_geom = (srs_enable==ORDER_KERNEL_SRS_ENABLE) ? srs_prb_x_port_x_symbol_cell
+                            : (section_id < prach_section_id_0 ? pusch_prb_x_port_x_symbol_cell : prach_prb_x_port_x_symbol_cell);
                         if(num_prb==0)
-                            num_prb=ORAN_MAX_PRB_X_SLOT;
+                        {
+                            if(start_prb >= prb_geom)
+                                break;
+                            num_prb = static_cast<uint16_t>(prb_geom - start_prb);
+                        }
+                        // Never read past the mbuf, even when numPrbu 0 expanded to the stride.
+                        if(ecpri_payload_cap > 0 && compressed_prb_size > 0)
+                        {
+                            const uint32_t hdr_end = static_cast<uint32_t>(current_length) + ORAN_IQ_UNCOMPRESSED_SECTION_OVERHEAD;
+                            if(hdr_end >= ecpri_payload_cap)
+                                break;
+                            const uint32_t room = (ecpri_payload_cap - hdr_end) / compressed_prb_size;
+                            if(num_prb > room)
+                                num_prb = static_cast<uint16_t>(room);
+                        }
+                        if(num_prb == 0)
+                            break;
                         const uint16_t prb_buffer_size = compressed_prb_size * num_prb;
 
-                        //WAR added for ru_type::SINGLE_SECT_MODE O-RU to pass. Will remove it when new FW is applied to fix the erronous ecpri payload length
-                        if(ru_type_cell != SINGLE_SECT_MODE && current_length + prb_buffer_size + ORAN_IQ_UNCOMPRESSED_SECTION_OVERHEAD > ecpri_payload_length)
+                        // ru_type 1 advertises a short eCPRI length on a valid one-section
+                        // packet. Failing that check ERROR7s the cell. Other RU types still do.
+                        if(ru_type_cell != SINGLE_SECT_MODE &&
+                           static_cast<uint32_t>(current_length) + prb_buffer_size + ORAN_IQ_UNCOMPRESSED_SECTION_OVERHEAD > ecpri_payload_length)
                         {
                             sanity_check = false;
                             break;
                         }
                         uint8_t *pkt_offset_ptr = section_buf + ORAN_IQ_UNCOMPRESSED_SECTION_OVERHEAD;
-                        uint8_t *gbuf_offset_ptr;
+                        uint8_t *gbuf_offset_ptr = nullptr;
                         uint8_t *gbuf_offset_ptr_srs = NULL;
-                        uint8_t *buffer;
+                        uint8_t *buffer = nullptr;
                         bool combined_srs_packet = false;
+                        uint16_t flow = 0xFFFF;
 
                         if constexpr (srs_enable==ORDER_KERNEL_SRS_ENABLE){
                             buffer = srs_buffer_cell;
-                            gbuf_offset_ptr = buffer + oran_srs_get_offset_from_hdr(pkt_thread, (uint16_t)get_eaxc_index(srs_eAxC_map_cell, srs_eAxC_num_cell,
-                                                                            oran_umsg_get_flowid(pkt_thread)),
+                            flow = get_eaxc_index_or_miss(srs_eAxC_map_cell, srs_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread));
+                            if(flow == 0xFFFF || buffer == nullptr) break;
+                            gbuf_offset_ptr = buffer + oran_srs_get_offset_from_hdr(pkt_thread, flow,
                                                         srs_symbols_x_slot, srs_prb_x_port_x_symbol_cell, prb_size,start_prb,srs_start_sym_cell);
                         }
                         else
@@ -3889,19 +3974,22 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
     
                                 if(srs_enable==ORDER_KERNEL_PUSCH_ONLY) {
                                 buffer = pusch_buffer_cell;
-                                gbuf_offset_ptr = buffer + oran_get_offset_from_hdr(pkt_thread, (uint16_t)get_eaxc_index(pusch_eAxC_map_cell, pusch_eAxC_num_cell,
-                                                                                oran_umsg_get_flowid(pkt_thread)),
+                                flow = get_eaxc_index_or_miss(pusch_eAxC_map_cell, pusch_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread));
+                                if(flow == 0xFFFF || buffer == nullptr) break;
+                                gbuf_offset_ptr = buffer + oran_get_offset_from_hdr(pkt_thread, flow,
                                                             pusch_symbols_x_slot, pusch_prb_x_port_x_symbol_cell, prb_size, start_prb);                                
                                 } else if(srs_enable==ORDER_KERNEL_SRS_AND_PUSCH) {
                                     buffer = pusch_buffer_cell;
-                                    gbuf_offset_ptr = buffer + oran_get_offset_from_hdr(pkt_thread,
-                                                             (uint16_t)get_eaxc_index(pusch_eAxC_map_cell, pusch_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread)),
+                                    flow = get_eaxc_index_or_miss(pusch_eAxC_map_cell, pusch_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread));
+                                    if(flow == 0xFFFF || buffer == nullptr) break;
+                                    gbuf_offset_ptr = buffer + oran_get_offset_from_hdr(pkt_thread, flow,
                                                              pusch_symbols_x_slot, pusch_prb_x_port_x_symbol_cell, prb_size, start_prb);
                                     if(combined_srs_active_for_cell &&
                                        ul_oran_srs_symbol_in_window(symbol_id_pkt, srs_start_sym_cell, srs_symbols_x_slot)) {
+                                        const uint16_t srs_flow = get_eaxc_index_or_miss(srs_eAxC_map_cell, srs_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread));
+                                        if(srs_flow == 0xFFFF || srs_buffer_cell == nullptr) break;
                                         combined_srs_packet = true;
-                                        gbuf_offset_ptr_srs = srs_buffer_cell + oran_srs_get_offset_from_hdr(pkt_thread,
-                                                                    (uint16_t)get_eaxc_index(srs_eAxC_map_cell, srs_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread)),
+                                        gbuf_offset_ptr_srs = srs_buffer_cell + oran_srs_get_offset_from_hdr(pkt_thread, srs_flow,
                                                                     srs_symbols_x_slot, srs_prb_x_port_x_symbol_cell, prb_size, start_prb, srs_start_sym_cell);
 
                                     }
@@ -3917,8 +4005,10 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                                     printf("ERROR invalid section_id %d for Cell %d F%dS%dS%d\n", section_id, cell_idx, frameId_pkt, subframeId_pkt, slotId_pkt);
                                     break;
                                 }
-                                gbuf_offset_ptr = buffer + oran_get_offset_from_hdr(pkt_thread, (uint16_t)get_eaxc_index(prach_eAxC_map_cell, prach_eAxC_num_cell,
-                                                                                oran_umsg_get_flowid(pkt_thread)),
+                                flow = get_eaxc_index_or_miss(prach_eAxC_map_cell, prach_eAxC_num_cell, oran_umsg_get_flowid(pkt_thread));
+                                // No PRACH occasion: the four ST3 pointers are null. Do not write them.
+                                if(flow == 0xFFFF || buffer == nullptr) break;
+                                gbuf_offset_ptr = buffer + oran_get_offset_from_hdr(pkt_thread, flow,
                                                             prach_symbols_x_slot, prach_prb_x_port_x_symbol_cell, prb_size, start_prb);
     
                                 /* prach_buffer_x_cell is populated based on number of PRACH PDU's, hence the index can be used as "Frequency domain occasion index"
@@ -3945,9 +4035,13 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                             }
                             else
                                 ob = !ul_oran_offset_in_bounds(symbol_id_pkt, start_prb, num_prb, prach_symbols_x_slot, prach_prb_x_port_x_symbol_cell);
+                            // Do not keep the pre-check section size. A failed bounds check used to
+                            // zero num_prb for the copy and still advance section_buf by that size.
                             if(ob)
-                                num_prb = 0;
+                                break;
                         }
+                        if(buffer == nullptr || gbuf_offset_ptr == nullptr)
+                            break;
                         if(comp_meth_cell == static_cast<uint8_t>(aerial_fh::UserDataCompressionMethod::BLOCK_FLOATING_POINT))
                         {
                             if(bit_width_cell == BFP_NO_COMPRESSION) // BFP with 16 bits is a special case and uses FP16, so copy the values
@@ -4010,6 +4104,9 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                         current_length += prb_buffer_size + ORAN_IQ_UNCOMPRESSED_SECTION_OVERHEAD;
                         section_buf = pkt_offset_ptr + prb_buffer_size;
                         ++num_sections;
+                        // One section per packet. Do not parse the mbuf bytes after it.
+                        if(ru_type_cell == SINGLE_SECT_MODE)
+                            break;
                         if(num_sections > ORAN_MAX_PRB_X_SLOT)
                         {
                             printf("Invalid U-Plane packet, num_sections %d > 273 for Cell %d F%dS%dS%d\n", num_sections, blockIdx.x, frameId_pkt, subframeId_pkt, slotId_pkt);
@@ -4078,7 +4175,13 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
         }
         if (tid == 0) {
             const unsigned long long current_time = __globaltimer();
-            if (first_packet_received && ((current_time - first_packet_received_time) > timeout_first_pkt_ns)) {
+            if (current_time >= kernel_deadline) {
+                if constexpr (srs_enable != ORDER_KERNEL_SRS_ENABLE) {
+                    if(pusch_prb_non_zero)
+                        signal_order_cell_timeout(sym_ord_done_mask_arr, sym_ord_done_sig_arr, num_order_cells_sym_mask_arr, cell_idx_mask);
+                }
+                atomicCAS(exit_cond_d_cell, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_TIMEOUT_NO_PKT);
+            } else if (first_packet_received && ((current_time - first_packet_received_time) > timeout_first_pkt_ns)) {
                 if constexpr (srs_enable==ORDER_KERNEL_SRS_ENABLE) {
                     if(timeout_log_enable){
                         if((current_time-DOCA_GPUNETIO_VOLATILE(*order_kernel_last_timeout_error_time_cell))>timeout_log_interval_ns){
@@ -4109,12 +4212,7 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                         }
                     }
                     if(pusch_prb_non_zero)
-                    {
-                        for(uint32_t idx=0;idx<ORAN_PUSCH_SYMBOLS_X_SLOT;idx++)
-                        {
-                            DOCA_GPUNETIO_VOLATILE(sym_ord_done_sig_arr[idx])=(uint32_t)SYM_RX_TIMEOUT;
-                        }
-                    }
+                        signal_order_cell_timeout(sym_ord_done_mask_arr, sym_ord_done_sig_arr, num_order_cells_sym_mask_arr, cell_idx_mask);
                 }
                 atomicCAS(exit_cond_d_cell, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT);
             } else if ((!first_packet_received) && ((current_time - kernel_start) > timeout_no_pkt_ns)) {
@@ -4148,12 +4246,7 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                         }
                     }
                     if(pusch_prb_non_zero)
-                    {
-                        for(uint32_t idx=0;idx<ORAN_PUSCH_SYMBOLS_X_SLOT;idx++)
-                        {
-                            DOCA_GPUNETIO_VOLATILE(sym_ord_done_sig_arr[idx])=(uint32_t)SYM_RX_TIMEOUT;
-                        }
-                    }
+                        signal_order_cell_timeout(sym_ord_done_mask_arr, sym_ord_done_sig_arr, num_order_cells_sym_mask_arr, cell_idx_mask);
                 }
                 atomicCAS(exit_cond_d_cell, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_TIMEOUT_NO_PKT);
             }
@@ -4168,7 +4261,14 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
         __syncthreads();
 
         {
-            doca_error_t ret = doca_gpu_dev_eth_rxq_recv<DOCA_GPUNETIO_ETH_EXEC_SCOPE_BLOCK,DOCA_GPUNETIO_ETH_MCST_DISABLED,DOCA_GPUNETIO_ETH_NIC_HANDLER_AUTO,DOCA_GPUNETIO_ETH_RX_ATTR_NONE>(doca_rxq_cell,max_rx_pkts_,rx_pkts_timeout_ns,&rx_buf_idx,&rx_pkt_num,nullptr);
+            __shared__ uint32_t recv_timeout_ns;
+            if(tid == 0) {
+                const unsigned long long now = __globaltimer();
+                recv_timeout_ns = (now >= kernel_deadline) ? 0u
+                    : static_cast<uint32_t>(min(static_cast<unsigned long long>(rx_pkts_timeout_ns), kernel_deadline - now));
+            }
+            __syncthreads();
+            doca_error_t ret = doca_gpu_dev_eth_rxq_recv<DOCA_GPUNETIO_ETH_EXEC_SCOPE_BLOCK,DOCA_GPUNETIO_ETH_MCST_DISABLED,DOCA_GPUNETIO_ETH_NIC_HANDLER_AUTO,DOCA_GPUNETIO_ETH_RX_ATTR_NONE>(doca_rxq_cell,max_rx_pkts_,recv_timeout_ns,&rx_buf_idx,&rx_pkt_num,nullptr);
             /* If any thread returns receive error, the whole execution stops */
             if (ret != DOCA_SUCCESS) {
                 aerial_fh_gpu_dev_semaphore_set_status(sem_gpu_aerial_fh_cell, sem_idx_rx, AERIAL_FH_GPU_SEMAPHORE_STATUS_ERROR);
@@ -4268,8 +4368,8 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
             }
         }
         DOCA_GPUNETIO_VOLATILE(*last_sem_idx_order_h_cell) = last_sem_idx_order;
-        uint32_t *start_cuphy_d_cell=*(start_cuphy_d+cell_idx);
-        DOCA_GPUNETIO_VOLATILE(*start_cuphy_d_cell) = 1;
+        if(start_cuphy_d_cell != nullptr)
+            DOCA_GPUNETIO_VOLATILE(*start_cuphy_d_cell) = 1;
     }
 }
 

@@ -339,6 +339,42 @@ public:
      * reconfiguration.
      */
     void                cleanup();
+
+    /**
+     * @brief One non-blocking query of the previous order kernel.
+     *
+     * Returns 0 if nothing is in flight or end_order has retired. The launch
+     * flag is cleared only on that success, before this entity is reused.
+     * Returns -1 while the event is CUDA_ERROR_NOT_READY and leaves the flag
+     * and active bit set. The next checkout queries again.
+     */
+    int                 waitPreviousOrderKernel();
+
+    enum class LaunchState : uint32_t { Pending = 0, Gpu = 1, Cpu = 2 };
+
+    /**
+     * @brief Publish exit 4 and record end_order on an idle stream.
+     *
+     * CAS Pending to Cpu. Returns false when a GPU launch already owns the slot.
+     * sym_ord_done_sig is the PUSCH symbol array (device pointer), or null.
+     */
+    bool                completeOrderOnCpu(cudaStream_t idle_stream, uint32_t* sym_ord_done_sig);
+
+    /**
+     * @brief Record the timeout completion even if a GPU launch owns the slot.
+     *
+     * Used when the launch flag is still false after the GPU budget. A second
+     * record from runOrder simply replaces this one.
+     */
+    void                publishOrderTimeout(cudaStream_t idle_stream, uint32_t* sym_ord_done_sig);
+
+    /// True once completeOrderOnCpu has published this slot.
+    bool                orderCompletedOnCpu() const;
+
+    /// cuEventQuery(end_order) is not CUDA_ERROR_NOT_READY. Does not clear the launch flag.
+    bool                previousKernelRetired();
+
+    uint64_t            getOrderLaunchedNs() const;
     
     /**
      * @brief Flush GPU memory to prepare for next slot
@@ -647,6 +683,7 @@ protected:
 
     std::atomic<bool> order_launched;                                          ///< Atomic flag: PUSCH/PRACH order kernel launched
     std::atomic<bool> order_launched_srs;                                      ///< Atomic flag: SRS order kernel launched
+    std::atomic<LaunchState> launch_state{LaunchState::Pending};               ///< Pending until runOrder claims Gpu or the CPU publishes exit 4
     std::atomic<uint64_t> order_launched_tsc_ns{};                             ///< Time (ns, Time::nowNs clock) the PUSCH/PUCCH/PRACH order kernel launch flag was set; 0 = not launched this slot
     std::atomic<uint64_t> order_launched_srs_tsc_ns{};                         ///< Time (ns, Time::nowNs clock) the SRS order kernel launch flag was set; 0 = not launched this slot
     int32_t cell_order_list[UL_MAX_CELLS_PER_SLOT];                            ///< List of cell indices assigned to this entity

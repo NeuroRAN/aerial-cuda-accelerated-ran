@@ -955,6 +955,8 @@ void PhyDriverCtx::init_gpu_resources(const context_config& ctx_cfg)
         ulMpsCtx->setCtx();
         CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&stream_order_srs_pd, CU_STREAM_NON_BLOCKING, -5));
         CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&stream_order_pd, CU_STREAM_NON_BLOCKING, -5));
+        // Not the order stream: a CPU-completed slot must not queue behind a 4 ms kernel.
+        CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&order_skip_stream, CU_STREAM_NON_BLOCKING, -5));
 
         // Prime device printf allocation in the UL order context before traffic.
         launch_order_kernel_printf_warmup(order_kerns_.order_kernel_printf_warmup, stream_order_pd);
@@ -1524,6 +1526,7 @@ PhyDriverCtx::~PhyDriverCtx()
 
         try {
             CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(stream_order_pd));
+            CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(order_skip_stream));
             if(this->enable_srs)
             {
                 CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(aggr_stream_srs));
@@ -1863,7 +1866,7 @@ SlotMapDl* PhyDriverCtx::getNextSlotMapDl()
 
     mlock_slot_map_dl.lock();
 
-    while(slot_map_dl_array[slot_map_dl_index]->reserve() != 0 && cnt < SLOT_MAP_NUM)
+    while(cnt < SLOT_MAP_NUM && slot_map_dl_array[slot_map_dl_index]->reserve() != 0)
     {
         slot_map_dl_index   = (slot_map_dl_index + 1) % SLOT_MAP_NUM;
         cnt++;
@@ -1885,9 +1888,19 @@ SlotMapUl* PhyDriverCtx::getNextSlotMapUl()
     SlotMapUl* sm  = nullptr;
     int      cnt = 0;
 
+    // Backstop for deferred releases (SlotMapUl::deferRelease): a slot map whose
+    // remaining UL tasks have not ended 100 ms later is released here, so it
+    // cannot hold its PUSCH/PRACH objects forever.
+    {
+        constexpr uint64_t kDeferredReleaseMaxNs = 100ull * NS_X_MS;
+        const uint64_t now_ns = static_cast<uint64_t>(Time::nowNs().count());
+        for(uint32_t i = 0; i < SLOT_MAP_NUM; i++)
+            slot_map_ul_array[i]->releaseIfDeferredStale(now_ns, kDeferredReleaseMaxNs);
+    }
+
     mlock_slot_map_ul.lock();
 
-    while(slot_map_ul_array[slot_map_ul_index]->reserve() != 0 && cnt < SLOT_MAP_NUM)
+    while(cnt < SLOT_MAP_NUM && slot_map_ul_array[slot_map_ul_index]->reserve() != 0)
     {
         slot_map_ul_index   = (slot_map_ul_index + 1) % SLOT_MAP_NUM;
         cnt++;
@@ -2503,6 +2516,11 @@ cudaStream_t PhyDriverCtx::getUlOrderStreamPd()
     return stream_order_pd;
 }
 
+cudaStream_t PhyDriverCtx::getOrderSkipStream()
+{
+    return order_skip_stream;
+}
+
 cudaStream_t PhyDriverCtx::getUlOrderStreamSrsPd()
 {
     return stream_order_srs_pd;
@@ -2544,7 +2562,7 @@ OrderEntity* PhyDriverCtx::getNextOrderEntity(int32_t* cell_idx_list,uint8_t cel
     mlock_oentity.lock();
     if(new_order_entity)
     {
-        while(order_entity_list[oentity_index]->reserve(cell_idx_list,cell_idx_list_size,new_order_entity) != 0 && cnt < ORDER_ENTITY_NUM)
+        while(cnt < ORDER_ENTITY_NUM && order_entity_list[oentity_index]->reserve(cell_idx_list,cell_idx_list_size,new_order_entity) != 0)
         {
             oentity_index = (oentity_index + 1) % ORDER_ENTITY_NUM;
             cnt++;
@@ -2626,8 +2644,8 @@ PhyUlBfwAggr* PhyDriverCtx::getNextUlBfwAggr(slot_params_aggr* aggr_slot_params)
     aggr_lock_cell_phy_ulbfw.lock();
 
     while(
-        aggr_ulbfw_items[aggr_last_ulbfw]->reserveCellGroup() != 0 &&
-        cnt < getUlbfwAggrPerCtx())
+        cnt < getUlbfwAggrPerCtx() &&
+        aggr_ulbfw_items[aggr_last_ulbfw]->reserveCellGroup() != 0)
     {
         aggr_last_ulbfw = (aggr_last_ulbfw + 1) % getUlbfwAggrPerCtx();
         cnt++;
@@ -2666,8 +2684,8 @@ PhyPuschAggr* PhyDriverCtx::getNextPuschAggr(slot_params_aggr* aggr_slot_params)
     aggr_lock_cell_phy_pusch.lock();
 
     while(
-        aggr_pusch_items[aggr_last_pusch]->reserveCellGroup() != 0 &&
-        cnt < pusch_aggr_x_ctx)
+        cnt < pusch_aggr_x_ctx &&
+        aggr_pusch_items[aggr_last_pusch]->reserveCellGroup() != 0)
     {
         aggr_last_pusch = (aggr_last_pusch + 1) % pusch_aggr_x_ctx;
         cnt++;
@@ -2704,8 +2722,8 @@ PhyPucchAggr* PhyDriverCtx::getNextPucchAggr(slot_params_aggr* aggr_slot_params)
     aggr_lock_cell_phy_pucch.lock();
 
     while(
-        aggr_pucch_items[aggr_last_pucch]->reserveCellGroup() != 0 &&
-        cnt < pucch_aggr_x_ctx)
+        cnt < pucch_aggr_x_ctx &&
+        aggr_pucch_items[aggr_last_pucch]->reserveCellGroup() != 0)
     {
         aggr_last_pucch = (aggr_last_pucch + 1) % pucch_aggr_x_ctx;
         cnt++;
@@ -2765,8 +2783,8 @@ PhyPrachAggr* PhyDriverCtx::getNextPrachAggr(slot_params_aggr* aggr_slot_params)
     aggr_lock_cell_phy_prach.lock();
 
     while(
-        aggr_prach_items[aggr_last_prach]->reserveCellGroup() != 0 &&
-        cnt < prach_aggr_x_ctx)
+        cnt < prach_aggr_x_ctx &&
+        aggr_prach_items[aggr_last_prach]->reserveCellGroup() != 0)
     {
         aggr_last_prach = (aggr_last_prach + 1) % prach_aggr_x_ctx;
         cnt++;
@@ -2777,6 +2795,42 @@ PhyPrachAggr* PhyDriverCtx::getNextPrachAggr(slot_params_aggr* aggr_slot_params)
         tmp = aggr_prach_items[aggr_last_prach].get();
         //Alreday set to the next one
         aggr_last_prach = (aggr_last_prach + 1) % prach_aggr_x_ctx;
+    }
+
+    const uint64_t now_ns = static_cast<uint64_t>(Time::nowNs().count());
+    if(tmp == nullptr)
+    {
+        // Every object is held. Report the oldest holder (at most once a second)
+        // so a slot map that never releases its PRACH object can be identified.
+        // Do not take the object back: its slot map may still run and release it.
+        static std::atomic<uint64_t> last_report_ns{0};
+        uint64_t last = last_report_ns.load(std::memory_order_relaxed);
+        if(now_ns - last > 1000ull * NS_X_MS && last_report_ns.compare_exchange_strong(last, now_ns))
+        {
+            PhyPrachAggr* oldest = nullptr;
+            uint64_t oldest_since = 0;
+            for(int i = 0; i < prach_aggr_x_ctx; i++)
+            {
+                PhyPrachAggr* p = aggr_prach_items[i].get();
+                const uint64_t since = p->getReservedNs();
+                if(p->isActive() && since != 0 && (oldest == nullptr || since < oldest_since))
+                {
+                    oldest = p;
+                    oldest_since = since;
+                }
+            }
+            if(oldest != nullptr && now_ns > oldest_since)
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                           "PRACH pool empty: oldest Aggr obj {:x} held {} ms since SFN {}.{} by UL slot map {}",
+                           oldest->getId(), (now_ns - oldest_since) / NS_X_MS, oldest->getOwnerSfn(),
+                           oldest->getOwnerSlot(), oldest->getOwnerSlotMap());
+        }
+    }
+    if(tmp)
+    {
+        const int sfn  = (aggr_slot_params && aggr_slot_params->si) ? aggr_slot_params->si->sfn_ : -1;
+        const int slot = (aggr_slot_params && aggr_slot_params->si) ? aggr_slot_params->si->slot_ : -1;
+        tmp->setReserved(now_ns, sfn, slot);
     }
 
     if(tmp && num_new_prach_handles)
@@ -2824,8 +2878,8 @@ PhySrsAggr* PhyDriverCtx::getNextSrsAggr(slot_params_aggr* aggr_slot_params)
     aggr_lock_cell_phy_srs.lock();
 
     while(
-        aggr_srs_items[aggr_last_srs]->reserveCellGroup() != 0 &&
-        cnt < srs_aggr_x_ctx)
+        cnt < srs_aggr_x_ctx &&
+        aggr_srs_items[aggr_last_srs]->reserveCellGroup() != 0)
     {
         aggr_last_srs = (aggr_last_srs + 1) % srs_aggr_x_ctx;
         cnt++;
@@ -2862,8 +2916,8 @@ PhyDlBfwAggr* PhyDriverCtx::getNextDlBfwAggr(slot_params_aggr* aggr_slot_params)
     aggr_lock_cell_phy_dlbfw.lock();
 
     while(
-        aggr_dlbfw_items[aggr_last_dlbfw]->reserveCellGroup() != 0 &&
-        cnt < PHY_DLBFW_AGGR_X_CTX)
+        cnt < PHY_DLBFW_AGGR_X_CTX &&
+        aggr_dlbfw_items[aggr_last_dlbfw]->reserveCellGroup() != 0)
     {
         aggr_last_dlbfw = (aggr_last_dlbfw + 1) % PHY_DLBFW_AGGR_X_CTX;
         cnt++;
@@ -2928,8 +2982,8 @@ PhyPdschAggr* PhyDriverCtx::getNextPdschAggr(slot_params_aggr* aggr_slot_params)
     aggr_lock_cell_phy_pdsch.lock();
 
     while(
-        aggr_pdsch_items[aggr_last_pdsch]->reserveCellGroup() != 0 &&
-        cnt < PHY_PDSCH_AGGR_X_CTX)
+        cnt < PHY_PDSCH_AGGR_X_CTX &&
+        aggr_pdsch_items[aggr_last_pdsch]->reserveCellGroup() != 0)
     {
         aggr_last_pdsch = (aggr_last_pdsch + 1) % PHY_PDSCH_AGGR_X_CTX;
         cnt++;
@@ -2965,8 +3019,8 @@ PhyPdcchAggr* PhyDriverCtx::getNextPdcchDlAggr(slot_params_aggr* aggr_slot_param
     aggr_lock_cell_phy_pdcch_dl.lock();
 
     while(
-        aggr_pdcch_dl_items[aggr_last_pdcch_dl]->reserveCellGroup() != 0 &&
-        cnt < PHY_PDCCH_DL_AGGR_X_CTX)
+        cnt < PHY_PDCCH_DL_AGGR_X_CTX &&
+        aggr_pdcch_dl_items[aggr_last_pdcch_dl]->reserveCellGroup() != 0)
     {
         aggr_last_pdcch_dl = (aggr_last_pdcch_dl + 1) % PHY_PDCCH_DL_AGGR_X_CTX;
         cnt++;
@@ -3011,8 +3065,8 @@ PhyPdcchAggr* PhyDriverCtx::getNextPdcchUlAggr(slot_params_aggr* aggr_slot_param
     aggr_lock_cell_phy_pdcch_ul.lock();
 
     while(
-        aggr_pdcch_ul_items[aggr_last_pdcch_ul]->reserveCellGroup() != 0 &&
-        cnt < PHY_PDCCH_UL_AGGR_X_CTX)
+        cnt < PHY_PDCCH_UL_AGGR_X_CTX &&
+        aggr_pdcch_ul_items[aggr_last_pdcch_ul]->reserveCellGroup() != 0)
     {
         if constexpr (PHY_PDCCH_UL_AGGR_X_CTX > 0)
             aggr_last_pdcch_ul = (aggr_last_pdcch_ul + 1) % PHY_PDCCH_UL_AGGR_X_CTX;
@@ -3050,8 +3104,8 @@ PhyPbchAggr* PhyDriverCtx::getNextPbchAggr(slot_params_aggr* aggr_slot_params)
     aggr_lock_cell_phy_pbch.lock();
 
     while(
-        aggr_pbch_items[aggr_last_pbch]->reserveCellGroup() != 0 &&
-        cnt < PHY_PBCH_AGGR_X_CTX)
+        cnt < PHY_PBCH_AGGR_X_CTX &&
+        aggr_pbch_items[aggr_last_pbch]->reserveCellGroup() != 0)
     {
         aggr_last_pbch = (aggr_last_pbch + 1) % PHY_PBCH_AGGR_X_CTX;
         cnt++;
@@ -3087,8 +3141,8 @@ PhyCsiRsAggr* PhyDriverCtx::getNextCsiRsAggr(slot_params_aggr* aggr_slot_params)
     aggr_lock_cell_phy_csirs.lock();
 
     while(
-        aggr_csirs_items[aggr_last_csirs]->reserveCellGroup() != 0 &&
-        cnt < PHY_CSIRS_AGGR_X_CTX)
+        cnt < PHY_CSIRS_AGGR_X_CTX &&
+        aggr_csirs_items[aggr_last_csirs]->reserveCellGroup() != 0)
     {
         aggr_last_csirs = (aggr_last_csirs + 1) % PHY_CSIRS_AGGR_X_CTX;
         cnt++;

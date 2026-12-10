@@ -2116,10 +2116,14 @@ namespace {
                     goto cleanup_err;
                 }
                 else
+                {
+                    if(slot_map_ul)
+                        aggr_prach_ptr->setOwnerSlotMap(static_cast<int>(slot_map_ul->getId()));
                     NVLOGI_FMT(TAG, "SFN {}.{} Map {} with MU {} got PRACH Aggr obj {:x} at {}",
                             sc->cell_groups.slot.slot_3gpp.sfn_, sc->cell_groups.slot.slot_3gpp.slot_, slot_map_ul->getId(),
                             mu, aggr_prach_ptr->getId(), Time::nowNs().count()
                         );
+                }
                 ul_task_count++;
             }
 
@@ -2401,6 +2405,22 @@ cleanup_err:
         }
         if(slot_map_ul!=nullptr)
         {
+            // An order-entity miss during a silent RU is a dropped slot. L2
+            // already handles the -2. It must not enter L1_RECOVERY, or the
+            // 320-slot cap exits the process. Buffer misses still count.
+            if(!isOKobjAvail && isAggrObjAvail && isUlDlBufAvail)
+            {
+                NVLOGD_FMT(TAG, "[UL] no order entity, skipping slot");
+                return -2;
+            }
+            // PUSCH objects held by that same silent queue. 314c29d exempted
+            // only the order entity. A PUSCH miss with the UL buffers present
+            // is the same outage, so do not count it either.
+            if(!isAggrObjAvail && isUlDlBufAvail)
+            {
+                NVLOGD_FMT(TAG, "[UL] no aggr PUSCH, skipping slot");
+                return -2;
+            }
             errorInfoUl->nonAvailCount++;
             if(errorInfoUl->prevSlotNonAvail){
                 if(errorInfoUl->nonAvailCount>pdctx->getAggr_obj_non_avail_th()) //Greater than Yaml configured threshold, Declare fatal error and exit

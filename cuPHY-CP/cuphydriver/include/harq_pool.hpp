@@ -36,6 +36,12 @@ static constexpr int MAX_HARQ_PID = 16;                        ///< Maximum numb
 static constexpr int MAX_BUCKET_MAP_ENTRIES = 64;              ///< Maximum number of HARQ buffer entries per bucket map cell
 static constexpr float MAX_HARQB_NS_BUCKET = 1000000000;       ///< Maximum HARQ buffer retention time in nanoseconds (1 second)
 static constexpr uint32_t HARQ_CLEANUP_HYSTERESIS = 5;          ///< Hysteresis count for HARQ buffer cleanup (delays cleanup to avoid thrashing)
+/// A buffer still "in use" this long after its PUSCH was set up belongs to a slot that was aborted without releasing it
+/// (order kernel never launched, slot completed on the CPU, parked channel object). It is detached ("orphaned") so the
+/// MAC can use the (rnti, hpid) again; otherwise one such buffer fails the PUSCH setup of the whole cell group in every
+/// slot that schedules that (rnti, hpid), until a restart. Normal PUSCH processing takes a few ms; the UL3 park rule
+/// gives up on an order 500 ms late.
+static constexpr int64_t HQBUF_STALE_IN_USE_NS = 1000000000LL;
 
 // #define DEBUG_HARQ_POOL
 
@@ -63,6 +69,7 @@ protected:
     uint16_t slot;                                                 ///< Slot number when buffer was last used
     std::atomic<bool> in_use;                                      ///< Atomic flag indicating if buffer is currently in use
     std::atomic<int> ref_count;                                    ///< Number of active references to this buffer (decremented on callback regardless of CRC/timeout)
+    std::atomic<bool> orphaned{false};                              ///< Detached from its bucket while still in use; goes back to its pool on release
     uint8_t num_tti_bundled;                                       ///< Number of TTI slots bundled (includes slot gaps, e.g., slots 4 and 6 = 3 TTIs)
 
 public:
@@ -319,6 +326,16 @@ public:
     }
 
     /**
+     * @brief Set the in-use flag only if it is clear
+     *
+     * @return true if this call set it (only one of concurrent callers gets true)
+     */
+    bool trySetInUse() {
+        bool expected = false;
+        return in_use.compare_exchange_strong(expected, true);
+    }
+
+    /**
      * @brief Check if buffer is in use
      *
      * @return true if buffer is currently in use, false otherwise
@@ -326,6 +343,30 @@ public:
     bool isInUse() {
         bool ret = in_use;
         return ret;
+    }
+
+    /**
+     * @brief Mark the buffer as detached from its bucket while still in use
+     */
+    void setOrphaned() {
+        orphaned = true;
+    }
+
+    /**
+     * @brief Check if the buffer was detached from its bucket while still in use
+     */
+    bool isOrphaned() const {
+        return orphaned.load();
+    }
+
+    /**
+     * @brief Clear the orphaned mark
+     *
+     * @return true if this call cleared it (only one of concurrent callers gets true)
+     */
+    bool clearOrphaned() {
+        bool expected = true;
+        return orphaned.compare_exchange_strong(expected, false);
     }
     /**
      * Get the number of TTI slots bundled for this HARQ process
@@ -361,6 +402,7 @@ public:
         rnti = 0;
         harq_pid = 0;
         in_use = false;
+        orphaned = false;
         cellDynIdx=-1;
         ref_count.store(0);
         num_tti_bundled = 0;
@@ -455,6 +497,54 @@ public:
      * @return 0 on success, negative error code if not found
      */
     int pullBuffer(uint32_t rnti, uint32_t harq_pid, uint64_t cell_id);
+
+    /**
+     * @brief Remove this exact HARQ buffer from the bucket
+     *
+     * Unlike pullBuffer(rnti, harq_pid, cell_id), it never removes another buffer that now holds the same key (a late
+     * release of an orphaned buffer must not take the replacement buffer out of the bucket).
+     *
+     * @param hb_ptr - HARQ buffer pointer
+     * @return 0 on success, -1 if the buffer is not in the bucket
+     */
+    int pullBuffer(HarqBuffer * hb_ptr);
+
+    /// What orphanIfStale() copies from the orphaned buffer for the log
+    struct HqbufStaleInfo {
+        uint16_t sfn = 0;
+        uint16_t slot = 0;
+        int64_t  age_ms = 0;
+    };
+
+    /**
+     * @brief Detach a stale in-use HARQ buffer from the bucket and mark it orphaned, in one critical section
+     *
+     * Under the entry lock of (rnti, harq_pid), the buffer must still be in the bucket, in use, and last used more
+     * than stale_ns before now. A concurrent release whose pullBuffer(hb_ptr) then fails is guaranteed to see the mark.
+     *
+     * @param hb_ptr - HARQ buffer pointer found by getBuffer(rnti, harq_pid, ...)
+     * @param rnti - RNTI that was searched
+     * @param harq_pid - HARQ process ID that was searched
+     * @param now - current time
+     * @param stale_ns - in-use time after which the buffer is stale
+     * @param info - on success, the orphaned buffer's SFN, slot and in-use time, copied under the lock (for the log)
+     * @return 0 if orphaned, 1 if still in the bucket but no longer stale, -1 if no longer in the bucket
+     */
+    int orphanIfStale(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, t_ns now, int64_t stale_ns, HqbufStaleInfo & info);
+
+    /**
+     * @brief Claim an idle HARQ buffer found by getBuffer() for reuse
+     *
+     * Under the entry lock of (rnti, harq_pid): if the buffer is still in the bucket (so not orphaned) and idle, set it
+     * in use (idle -> in-use transition only) with a fresh timestamp.
+     *
+     * @param hb_ptr - HARQ buffer pointer found by getBuffer(rnti, harq_pid, ...)
+     * @param rnti - RNTI that was searched
+     * @param harq_pid - HARQ process ID that was searched
+     * @param cell_id - cell that was searched (the buffer must still carry this RNTI and cell)
+     * @return 0 if claimed, -1 if no longer in the bucket, no longer this key's or no longer idle
+     */
+    int claimIdleBuffer(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, uint64_t cell_id);
 
     struct HarqBucketEntry  bucket_map[MAX_BUCKET_ENTRY][MAX_HARQ_PID]; ///< 2D map of bucket entries [entry_index][harq_pid] for collision handling
 
@@ -631,6 +721,25 @@ public:
      * @return 0 on success, negative error code on failure
      */
     int unsetInUse(HarqBuffer * hb_ptr);
+
+    /**
+     * @brief Return an orphaned buffer whose last reference is gone to its pool
+     *
+     * For the paths that keep a buffer for a retransmission (unsetInUse only): an orphaned buffer has no bucket entry
+     * any more, so nothing would ever release it.
+     *
+     * @param hb_ptr - HARQ buffer pointer
+     * @return true if the buffer was orphaned and has been released
+     */
+    bool releaseIfOrphaned(HarqBuffer * hb_ptr);
+
+    /**
+     * @brief Give an orphaned buffer back to its pool; only the caller that clears the mark does it
+     *
+     * @param hb_ptr - HARQ buffer pointer (orphaned)
+     * @return 0 if this call returned it to its pool, -1 otherwise
+     */
+    int releaseOrphan(HarqBuffer * hb_ptr);
     
     /**
      * @brief Clean up unused HARQ buffers from all buckets
@@ -657,6 +766,7 @@ public:
 
 protected:
     uint64_t                                    id;            ///< Unique manager identifier (timestamp-based)
+    std::atomic<uint64_t>                       nof_orphaned_buffers{0}; ///< Stale in-use buffers detached so far
     phydriver_handle                            pdh;           ///< Physical layer driver handle
     GpuDevice*                                  gDev;          ///< GPU device pointer for buffer operations
     std::vector<std::unique_ptr<HarqPool>>      hb_pool_list;  ///< List of HARQ pools (one per buffer size)
