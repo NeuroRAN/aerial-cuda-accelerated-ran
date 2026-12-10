@@ -259,28 +259,37 @@ int HarqBucket::getBuffer(HarqBuffer ** hb_ptr, uint32_t rnti, uint32_t harq_pid
 }
 
 // Release this exact buffer from bucket_map
-int HarqBucket::pullBuffer(HarqBuffer * hb_ptr) {
+int HarqBucket::pullBuffer(HarqBuffer * hb_ptr, bool only_unreferenced) {
     if(hb_ptr == nullptr)
         return EINVAL;
     const uint32_t harq_pid = hb_ptr->getHarqPid();
     if(harq_pid >= MAX_HARQ_PID)
         return EINVAL;
     const int r_index = (hb_ptr->getRnti()%256)/MAX_BUCKET_ENTRY;
-    bool found = false;
+    int ret = -1;
 
     bucket_map[r_index][harq_pid].mlock.lock();
     for(int k=0; k<MAX_BUCKET_MAP_ENTRIES; k++)
     {
         if(bucket_map[r_index][harq_pid].hb_rnti_v[k] == hb_ptr)
         {
-            bucket_map[r_index][harq_pid].hb_rnti_v[k] = nullptr;
-            found = true;
+            // joinInFlight() takes its reference under this lock, so a join is either seen here or finds the pointer
+            // gone.
+            if(only_unreferenced && hb_ptr->getRefCount() > 0)
+            {
+                ret = 1;
+            }
+            else
+            {
+                bucket_map[r_index][harq_pid].hb_rnti_v[k] = nullptr;
+                ret = 0;
+            }
             break;
         }
     }
     bucket_map[r_index][harq_pid].mlock.unlock();
 
-    return found ? 0 : -1;
+    return ret;
 }
 
 int HarqBucket::orphanIfStale(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, t_ns now, int64_t stale_ns, HqbufStaleInfo & info) {
@@ -341,6 +350,83 @@ int HarqBucket::claimIdleBuffer(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t har
                hb_ptr->trySetInUse())
             {
                 hb_ptr->setTimestampLastUsed();
+                ret = 0;
+            }
+            break;
+        }
+    }
+    bucket_map[r_index][harq_pid].mlock.unlock();
+
+    return ret;
+}
+
+int HarqBucket::joinInFlight(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, uint64_t cell_id, uint16_t sfn,
+                             uint16_t slot, uint8_t pusch_aggr_factor) {
+    if(hb_ptr == nullptr || harq_pid >= MAX_HARQ_PID)
+        return EINVAL;
+    const int r_index = (rnti%256)/MAX_BUCKET_ENTRY;
+    int ret = -1;
+
+    bucket_map[r_index][harq_pid].mlock.lock();
+    for(int k=0; k<MAX_BUCKET_MAP_ENTRIES; k++)
+    {
+        if(bucket_map[r_index][harq_pid].hb_rnti_v[k] == hb_ptr)
+        {
+            // A buffer still found here is not orphaned and has not been unlinked by a free path. The reference keeps
+            // a free path that releases with pullBuffer(hb_ptr, true) from unlinking it.
+            if(hb_ptr->isOrphaned() || hb_ptr->getRnti() != rnti || hb_ptr->getCellId() != cell_id ||
+               !hb_ptr->isInUse())
+            {
+                break;
+            }
+            // No reference: a setup that has not published the buffer yet (its refAdd() comes after setSfnSlot()
+            // and its refReset()), or a slot freeing it. Neither may be joined.
+            if(hb_ptr->getRefCount() <= 0)
+            {
+                ret = 1;
+                break;
+            }
+            // Read after the reference check, so these are the publishing setup's values.
+            const uint16_t slot_diff = (sfn * 20 + slot) - (hb_ptr->getSfn() * 20 + hb_ptr->getSlot());
+            if(hb_ptr->getNumTtiBundled() + slot_diff > pusch_aggr_factor)
+            {
+                ret = 2;
+                break;
+            }
+            hb_ptr->refAdd();
+            hb_ptr->incrementNumTtiBundled(slot_diff);
+            ret = 0;
+            break;
+        }
+    }
+    bucket_map[r_index][harq_pid].mlock.unlock();
+
+    return ret;
+}
+
+int HarqBucket::idleIfUnreferenced(HarqBuffer * hb_ptr) {
+    if(hb_ptr == nullptr)
+        return EINVAL;
+    const uint32_t harq_pid = hb_ptr->getHarqPid();
+    if(harq_pid >= MAX_HARQ_PID)
+        return EINVAL;
+    const int r_index = (hb_ptr->getRnti()%256)/MAX_BUCKET_ENTRY;
+    int ret = -1;
+
+    bucket_map[r_index][harq_pid].mlock.lock();
+    for(int k=0; k<MAX_BUCKET_MAP_ENTRIES; k++)
+    {
+        if(bucket_map[r_index][harq_pid].hb_rnti_v[k] == hb_ptr)
+        {
+            if(hb_ptr->getRefCount() > 0)
+            {
+                ret = 1;
+            }
+            else
+            {
+                hb_ptr->unsetInUse();
+                //Reset the number of TTIs that this HARQ buffer is bundled with. This to start fresh count in the next bundling window.
+                hb_ptr->resetNumTtiBundled();
                 ret = 0;
             }
             break;
@@ -500,6 +586,7 @@ int HarqPoolManager::bucketFindBuffer(HarqBuffer ** hb_ptr, uint32_t rnti, uint3
 }
 
 int HarqPoolManager::bucketAllocateBuffer(HarqBuffer ** hb_ptr, size_t buf_size, uint32_t rnti, uint32_t harq_pid, uint8_t* ndi, uint64_t cell_id, bool is_bundled_pdu, uint8_t pusch_aggr_factor, uint16_t sfn, uint16_t slot) {
+    bool joined = false;
     HarqPool * hb_pool = nullptr;
     t_ns now = Time::nowNs();
     PhyDriverCtx * pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
@@ -601,9 +688,9 @@ int HarqPoolManager::bucketAllocateBuffer(HarqBuffer ** hb_ptr, size_t buf_size,
                     sfn, slot, rnti, harq_pid, cell_id, info.sfn, info.slot, info.age_ms, n);
                 // The orphan is never freed from here: only a release by its own slot returns it to the pool. A setup
                 // that already copied the pointer out of the bucket can't reuse it: claimIdleBuffer() no longer finds it.
-                // One order leaks it: orphanIfStale() reads in_use == true, then the slot's keep path stores
-                // in_use = false and reads the mark before it is set (releaseIfOrphaned does nothing), then the mark is
-                // set. Nothing returns that buffer to the pool: one leaked buffer, never a second owner.
+                // The slot's keep path marks the buffer idle under the same entry lock (idleIfUnreferenced()): either
+                // it finds the buffer gone and its releaseIfOrphaned() sees the mark, or the buffer was already idle
+                // here and was not orphaned.
             }
             else
             {
@@ -633,17 +720,31 @@ int HarqPoolManager::bucketAllocateBuffer(HarqBuffer ** hb_ptr, size_t buf_size,
         {
             if(is_bundled_pdu && (*ndi == 0) && ((*hb_ptr)->getSize() >= buf_size))
             {
-                uint16_t Slot_diff = ((sfn * 20 + slot) - ((*hb_ptr)->getSfn() * 20  + (*hb_ptr)->getSlot()));
-                if((*hb_ptr)->getNumTtiBundled() + Slot_diff <= pusch_aggr_factor)
+                /* Join under the bucket-entry lock, where the window is checked too: the previous TTI's slot may be
+                   freeing this buffer (it stays in use until it leaves the bucket), and a setup that just inserted it
+                   publishes its SFN/slot before its reference. A free sees this reference and keeps the buffer; a
+                   buffer gone from the bucket is looked up again; one without a reference is not joined. */
+                const int join = hb_bucket_list[rnti%MAX_BUCKET_ENTRY]->joinInFlight(*hb_ptr, rnti, harq_pid, cell_id, sfn, slot, pusch_aggr_factor);
+                if(join < 0)
                 {
-                    (*hb_ptr)->incrementNumTtiBundled(Slot_diff);
+                    NVLOGI_FMT(TAG, "SFN {}.{}: in-flight hqbuf rnti {} hpid {} cell_id {} changed before the bundle join; looking it up again",
+                        sfn, slot, rnti, harq_pid, cell_id);
+                    (*hb_ptr) = nullptr;
+                    return bucketAllocateBuffer(hb_ptr, buf_size, rnti, harq_pid, ndi, cell_id, is_bundled_pdu, pusch_aggr_factor, sfn, slot);
                 }
-                else
+                if(join == 1)
                 {
-                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Error: MAC reusing hqbuf for SFN {}.{} cur sfn {}.{} rnti {} hpid {} cell_id {} ndi {}  Slot_diff {} num_tti_bundled {} pusch_aggr_factor while UL processing in flight outside bundling window. Return failure",
-                            (*hb_ptr)->getSfn(), (*hb_ptr)->getSlot(), sfn, slot, rnti, harq_pid, cell_id, *ndi, Slot_diff, (*hb_ptr)->getNumTtiBundled(), pusch_aggr_factor);
+                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Error: MAC reusing hqbuf cur sfn {}.{} rnti {} hpid {} cell_id {} ndi {} while another setup publishes it or its slot frees it. Return failure",
+                            sfn, slot, rnti, harq_pid, cell_id, *ndi);
                     return -1;
                 }
+                if(join == 2)
+                {
+                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Error: MAC reusing hqbuf cur sfn {}.{} rnti {} hpid {} cell_id {} ndi {} pusch_aggr_factor {} while UL processing in flight outside bundling window. Return failure",
+                            sfn, slot, rnti, harq_pid, cell_id, *ndi, pusch_aggr_factor);
+                    return -1;
+                }
+                joined = true;
             }
             else
             {
@@ -722,13 +823,16 @@ int HarqPoolManager::bucketAllocateBuffer(HarqBuffer ** hb_ptr, size_t buf_size,
     
     (*hb_ptr)->increaseTxCount();
     (*hb_ptr)->setTimestampLastUsed();
-    (*hb_ptr)->refAdd();
     (*hb_ptr)->setSfnSlot(sfn, slot);
     (*hb_ptr)->setInUse(); //set in use after every successful allocation
+    // The reference publishes the buffer to joinInFlight(), which joins only a buffer that holds one: taken last, after
+    // the SFN/slot and the refReset() above, so a joiner never reads stale fields and its reference is never zeroed.
+    if(!joined) // joinInFlight() already took this setup's reference
+        (*hb_ptr)->refAdd();
     return 0;
 }
 
-int HarqPoolManager::bucketReleaseBuffer(HarqBuffer * hb_ptr) {
+int HarqPoolManager::bucketReleaseBuffer(HarqBuffer * hb_ptr, bool only_unreferenced) {
 
     HarqPool * hb_pool = nullptr;
     HarqBucket * hb_bucket = nullptr;
@@ -742,7 +846,13 @@ int HarqPoolManager::bucketReleaseBuffer(HarqBuffer * hb_ptr) {
         return releaseOrphan(hb_ptr);
 
     // Remove this exact buffer from its bucket
-    if(hb_bucket_list[hb_ptr->getRnti()%MAX_BUCKET_ENTRY]->pullBuffer(hb_ptr))
+    const int pulled = hb_bucket_list[hb_ptr->getRnti()%MAX_BUCKET_ENTRY]->pullBuffer(hb_ptr, only_unreferenced);
+    if(pulled == 1)
+    {
+        // The next TTI of a bundle joined it after the caller's last refSub(); that slot releases it.
+        return 1;
+    }
+    if(pulled)
     {
         // bucketAllocateBuffer() may have orphaned it after the check above. The mark is set under the bucket-entry
         // lock that this failed pull also took, so it is visible here.
@@ -787,6 +897,12 @@ bool HarqPoolManager::releaseIfOrphaned(HarqBuffer * hb_ptr) {
     if(hb_ptr == nullptr || !hb_ptr->isOrphaned() || hb_ptr->getRefCount() > 0)
         return false;
     return bucketReleaseBuffer(hb_ptr) == 0;
+}
+
+int HarqPoolManager::idleIfUnreferenced(HarqBuffer * hb_ptr) {
+    if(hb_ptr == nullptr)
+        return EINVAL;
+    return hb_bucket_list[hb_ptr->getRnti()%MAX_BUCKET_ENTRY]->idleIfUnreferenced(hb_ptr);
 }
 
 int HarqPoolManager::unsetInUse(HarqBuffer * hb_ptr) {

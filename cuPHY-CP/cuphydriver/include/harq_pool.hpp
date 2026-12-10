@@ -42,8 +42,8 @@ static constexpr uint32_t HARQ_CLEANUP_HYSTERESIS = 5;          ///< Hysteresis 
 /// slot that schedules that (rnti, hpid), until a restart. Normal PUSCH processing, a TTI bundle included, takes a few
 /// ms, and the MAC schedules an (rnti, hpid) again only after its CRC or a HARQ timeout. Every ms past that fails the
 /// whole cell group's PUSCH in the slots that schedule the key: with 1 s, a 10 ms fronthaul cut left ~1 s of failed
-/// PUSCH setups behind it. An orphan is never reused while in use, so a slot parked longer (the UL3 park rule
-/// waits up to 500 ms) still completes safely into it; only its HARQ soft bits are lost.
+/// PUSCH setups behind it. An orphan is never reused while in use, so a slot still waiting longer (UL3's 10 ms
+/// threshold only logs, it does not end the wait) still completes safely into it; only its HARQ soft bits are lost.
 static constexpr int64_t HQBUF_STALE_IN_USE_NS = 50000000LL;
 
 // #define DEBUG_HARQ_POOL
@@ -508,9 +508,12 @@ public:
      * release of an orphaned buffer must not take the replacement buffer out of the bucket).
      *
      * @param hb_ptr - HARQ buffer pointer
-     * @return 0 on success, -1 if the buffer is not in the bucket
+     * @param only_unreferenced - leave the buffer in the bucket if it holds a reference again (a TTI-bundle join,
+     *                            see joinInFlight(), took one after the caller's last refSub())
+     * @return 0 on success, -1 if the buffer is not in the bucket, 1 if it was left in the bucket because it is
+     *         referenced again
      */
-    int pullBuffer(HarqBuffer * hb_ptr);
+    int pullBuffer(HarqBuffer * hb_ptr, bool only_unreferenced = false);
 
     /// What orphanIfStale() copies from the orphaned buffer for the log
     struct HqbufStaleInfo {
@@ -548,6 +551,41 @@ public:
      * @return 0 if claimed, -1 if no longer in the bucket, no longer this key's or no longer idle
      */
     int claimIdleBuffer(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, uint64_t cell_id);
+
+    /**
+     * @brief Join an in-flight HARQ buffer found by getBuffer() for the next TTI of a bundle
+     *
+     * Under the entry lock of (rnti, harq_pid): if the buffer is still in the bucket (so not orphaned, and not on its
+     * way back to the pool), still carries this RNTI and cell, is in use and holds a reference, and this TTI is
+     * inside its bundling window, take a reference and count the TTI. A free path that releases with
+     * pullBuffer(hb_ptr, true) under the same lock then sees the reference and leaves the buffer to the joiner.
+     *
+     * A buffer without a reference is not joined: either its setup has not published it yet (bucketAllocateBuffer()
+     * takes its reference last, after its SFN/slot and bundle count are written) or its last slot is freeing it.
+     *
+     * @param hb_ptr - HARQ buffer pointer found by getBuffer(rnti, harq_pid, ...)
+     * @param rnti - RNTI that was searched
+     * @param harq_pid - HARQ process ID that was searched
+     * @param cell_id - cell that was searched
+     * @param sfn - SFN of the joining TTI
+     * @param slot - slot of the joining TTI
+     * @param pusch_aggr_factor - bundling window in TTIs
+     * @return 0 if joined (reference taken), -1 if no longer in the bucket, this key's or in use (look it up again),
+     *         1 if not joinable now (no reference yet or any more), 2 if this TTI is outside the bundling window
+     */
+    int joinInFlight(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, uint64_t cell_id, uint16_t sfn, uint16_t slot,
+                     uint8_t pusch_aggr_factor);
+
+    /**
+     * @brief Mark a buffer kept for a retransmission idle, unless a TTI-bundle join holds a reference again
+     *
+     * Under the entry lock of the buffer's own (rnti, harq_pid), like joinInFlight(): a join that took a reference
+     * after the caller's last refSub() keeps the buffer in use for its own slot.
+     *
+     * @param hb_ptr - HARQ buffer pointer
+     * @return 0 if marked idle (and its bundle count reset), 1 if referenced again, -1 if not in the bucket
+     */
+    int idleIfUnreferenced(HarqBuffer * hb_ptr);
 
     struct HarqBucketEntry  bucket_map[MAX_BUCKET_ENTRY][MAX_HARQ_PID]; ///< 2D map of bucket entries [entry_index][harq_pid] for collision handling
 
@@ -711,9 +749,11 @@ public:
      * HarqPool based on its size. Buffer state is cleared before returning.
      *
      * @param hb_ptr - HARQ buffer pointer to release
-     * @return 0 on success, negative error code on failure
+     * @param only_unreferenced - for a slot's own release after its last refSub(): keep the buffer if a TTI-bundle
+     *                            join took a reference meanwhile (checked under the bucket-entry lock)
+     * @return 0 on success, 1 if kept for a joined TTI, negative error code on failure
      */
-    int bucketReleaseBuffer(HarqBuffer * hb_ptr);
+    int bucketReleaseBuffer(HarqBuffer * hb_ptr, bool only_unreferenced = false);
     
     /**
      * @brief Mark HARQ buffer as not in use (for retransmissions)
@@ -724,6 +764,15 @@ public:
      * @return 0 on success, negative error code on failure
      */
     int unsetInUse(HarqBuffer * hb_ptr);
+
+    /**
+     * @brief For a slot's keep path after its last refSub(): mark the buffer idle for its retransmission, under the
+     *        bucket-entry lock, unless a TTI-bundle join took a reference meanwhile (see HarqBucket::idleIfUnreferenced)
+     *
+     * @param hb_ptr - HARQ buffer pointer
+     * @return 0 if marked idle, 1 if referenced again, -1 if not in the bucket (orphaned or already released)
+     */
+    int idleIfUnreferenced(HarqBuffer * hb_ptr);
 
     /**
      * @brief Return an orphaned buffer whose last reference is gone to its pool

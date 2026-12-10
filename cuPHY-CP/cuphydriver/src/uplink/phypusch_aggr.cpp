@@ -955,7 +955,8 @@ int PhyPuschAggr::setup(
             hb->refSub();
             if(hb->getRefCount() <= 0)
             {
-                hb_pool_m->bucketReleaseBuffer(hb);
+                // Rechecked under the bucket-entry lock: a TTI-bundle join may have taken a reference since.
+                hb_pool_m->bucketReleaseBuffer(hb, true);
             }
         }
         hq_buffer_counter = 0;
@@ -1555,7 +1556,8 @@ int PhyPuschAggr::callback(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeo
 
             if(hb_slot[k]->getRefCount() <= 0)
             {
-                hb_pool_m->bucketReleaseBuffer(hb_slot[k]);
+                // Rechecked under the bucket-entry lock: a TTI-bundle join may have taken a reference since.
+                hb_pool_m->bucketReleaseBuffer(hb_slot[k], true);
             }
         }
     }
@@ -1579,22 +1581,32 @@ int PhyPuschAggr::callback(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeo
                         continue;
                     }
                     hb_slot[hb_slot_index]->refSub(); //Got a callback for this HARQ buffer so we can reduce the number of activer references to this HARQ buffer
-                    if(hb_slot[hb_slot_index]->getRefCount() <= 0)
-                    {
-                        hb_pool_m->unsetInUse(hb_slot[hb_slot_index]);
-                        //Reset the number of TTIs that this HARQ buffer is bundled with. This to start fresh count in the next bundling window.
-                        hb_slot[hb_slot_index]->resetNumTtiBundled();
-                    }
                     //If OK timesout even for 1 cell, PUSCH pipeline does not run. Which means that HARQ buffer contents are not reset and contain residual data.
                     //if okTimeout == true and NDI==1, free such a HARQ buffer to prevent recombining with residual data of another UE.
-                    if((DataOut.pTbCrcs[offsetsTbCrc] == 0) || (gpu_early_harq_timeout==true) || (cell_timeout_list[hb_slot[hb_slot_index]->getCellDynIdx()]!=ORDER_KERNEL_EXIT_PRB) || (okTimeout && pusch->cell_grp_info.pUePrms[k].ndi==1))
+                    const bool free_buf = (DataOut.pTbCrcs[offsetsTbCrc] == 0) || (gpu_early_harq_timeout==true) || (cell_timeout_list[hb_slot[hb_slot_index]->getCellDynIdx()]!=ORDER_KERNEL_EXIT_PRB) || (okTimeout && pusch->cell_grp_info.pUePrms[k].ndi==1);
+                    // A buffer this slot frees keeps in_use until bucketReleaseBuffer() has unlinked it under its
+                    // bucket-entry lock (pushBuffer() then clears it). claimIdleBuffer() takes only an idle buffer under
+                    // that same lock, so a setup can't claim a buffer on its way back to the pool. Only a buffer kept for
+                    // a retransmission becomes idle here. Both decisions recheck the reference count under that lock:
+                    // the next TTI of a bundle may have joined (joinInFlight()) after the refSub() above, and then
+                    // its own slot owns the buffer.
+                    if(!free_buf && hb_slot[hb_slot_index]->getRefCount() <= 0)
+                    {
+                        hb_pool_m->idleIfUnreferenced(hb_slot[hb_slot_index]);
+                    }
+                    if(free_buf)
                     {
                         NVLOGI_FMT(TAG, "SFN {}.{} Freeing HARQ buffer ue={} ndi={} offsetsTbCrc={} DataOut.pTbCrcs[offsetsTbCrc]={} gpu_early_harq_timeout={} hb_slot_index={} hb_slot[hb_slot_index]->getCellDynIdx()={} cell_timeout={} okTimeout={} ref_count={}",
                             si->sfn_, si->slot_,k,pusch->cell_grp_info.pUePrms[k].ndi,offsetsTbCrc,DataOut.pTbCrcs[offsetsTbCrc],gpu_early_harq_timeout,hb_slot_index,hb_slot[hb_slot_index]->getCellDynIdx(),cell_timeout_list[hb_slot[hb_slot_index]->getCellDynIdx()],okTimeout, hb_slot[hb_slot_index]->getRefCount());
                         if(hb_slot[hb_slot_index]->getRefCount() <= 0)
                         {
-                            if(!hb_pool_m->bucketReleaseBuffer(hb_slot[hb_slot_index])) {
+                            // Rechecked under the bucket-entry lock: a TTI-bundle join may have taken a reference since.
+                            const int released = hb_pool_m->bucketReleaseBuffer(hb_slot[hb_slot_index], true);
+                            if(released == 0) {
                                 count++;
+                            }
+                            else if(released == 1) {
+                                NVLOGI_FMT(TAG, "SFN {}.{} HARQ buffer kept for the next TTI of its bundle", si->sfn_, si->slot_);
                             }
                             else {
                                 NVLOGI_FMT(TAG, "SFN {}.{} HARQ buffer already released (possibly due to HARQ pool depletion)",si->sfn_, si->slot_);
