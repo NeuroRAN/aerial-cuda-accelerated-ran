@@ -556,17 +556,25 @@ public:
      * @brief Join an in-flight HARQ buffer found by getBuffer() for the next TTI of a bundle
      *
      * Under the entry lock of (rnti, harq_pid): if the buffer is still in the bucket (so not orphaned, and not on its
-     * way back to the pool), still carries this RNTI and cell, and is in use, take a reference. A free path that
-     * releases with pullBuffer(hb_ptr, true) under the same lock then sees the reference and leaves the buffer to
-     * the joiner.
+     * way back to the pool), still carries this RNTI and cell, is in use and holds a reference, and this TTI is
+     * inside its bundling window, take a reference and count the TTI. A free path that releases with
+     * pullBuffer(hb_ptr, true) under the same lock then sees the reference and leaves the buffer to the joiner.
+     *
+     * A buffer without a reference is not joined: either its setup has not published it yet (bucketAllocateBuffer()
+     * takes its reference last, after its SFN/slot and bundle count are written) or its last slot is freeing it.
      *
      * @param hb_ptr - HARQ buffer pointer found by getBuffer(rnti, harq_pid, ...)
      * @param rnti - RNTI that was searched
      * @param harq_pid - HARQ process ID that was searched
      * @param cell_id - cell that was searched
-     * @return 0 if joined (reference taken), -1 otherwise
+     * @param sfn - SFN of the joining TTI
+     * @param slot - slot of the joining TTI
+     * @param pusch_aggr_factor - bundling window in TTIs
+     * @return 0 if joined (reference taken), -1 if no longer in the bucket, this key's or in use (look it up again),
+     *         1 if not joinable now (no reference yet or any more), 2 if this TTI is outside the bundling window
      */
-    int joinInFlight(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, uint64_t cell_id);
+    int joinInFlight(HarqBuffer * hb_ptr, uint32_t rnti, uint32_t harq_pid, uint64_t cell_id, uint16_t sfn, uint16_t slot,
+                     uint8_t pusch_aggr_factor);
 
     /**
      * @brief Mark a buffer kept for a retransmission idle, unless a TTI-bundle join holds a reference again

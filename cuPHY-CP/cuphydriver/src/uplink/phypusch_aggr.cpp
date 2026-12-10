@@ -955,7 +955,8 @@ int PhyPuschAggr::setup(
             hb->refSub();
             if(hb->getRefCount() <= 0)
             {
-                hb_pool_m->bucketReleaseBuffer(hb);
+                // Rechecked under the bucket-entry lock: a TTI-bundle join may have taken a reference since.
+                hb_pool_m->bucketReleaseBuffer(hb, true);
             }
         }
         hq_buffer_counter = 0;
