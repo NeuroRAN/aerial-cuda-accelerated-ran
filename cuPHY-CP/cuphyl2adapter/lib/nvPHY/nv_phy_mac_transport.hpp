@@ -333,6 +333,14 @@ public:
 
     bool get_all_cells_configured();
 
+    /**
+     * Whether SLOT.indication is sent once per started cell, tagged with that cell's id, instead of once per
+     * transport instance. Set by the optional `slot_indication_per_cell` key (default 0).
+     */
+    [[nodiscard]] bool get_slot_indication_per_cell() const noexcept {
+        return slot_indication_per_cell != 0;
+    }
+
 private:
     bool cell_map_enabled = false;
     int32_t test_type = 0; // 0: normal test, 1: l2adapter standalone test
@@ -347,6 +355,9 @@ private:
 
     // Handle for limitation that all cells need to be configured at initial
     int32_t wait_all_cell_config = 1;
+
+    // Send one SLOT.indication per started cell instead of one per transport instance
+    int32_t slot_indication_per_cell = 0;
 };
 
 } // namespace nv

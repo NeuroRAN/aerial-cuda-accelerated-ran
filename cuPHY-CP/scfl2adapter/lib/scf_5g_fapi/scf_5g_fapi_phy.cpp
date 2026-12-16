@@ -32,6 +32,7 @@
 #include "memfoot_global.h"
 #include "memtrace.h"
 #include <array>
+#include <bit>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -686,8 +687,16 @@ void phy::send_slot_error_indication(slot_command_api::slot_indication& slot_3gp
         if (!transport.is_started()) {
             continue;
         }
-        int32_t cell_id = transport.get_phy_cell_id(0);
-        send_error_indication_l1(SCF_FAPI_SLOT_INDICATION, SCF_ERROR_CODE_MSG_LATE_SLOT_ERR, slot_3gpp.sfn_, slot_3gpp.slot_, cell_id);
+        if (!phy_module().transport_wrapper().get_slot_indication_per_cell()) {
+            int32_t cell_id = transport.get_phy_cell_id(0);
+            send_error_indication_l1(SCF_FAPI_SLOT_INDICATION, SCF_ERROR_CODE_MSG_LATE_SLOT_ERR, slot_3gpp.sfn_, slot_3gpp.slot_, cell_id);
+            continue;
+        }
+        // In per-cell mode every started cell gets the late-slot error in place of its SLOT.indication.
+        for (uint64_t started = transport.get_started_cells_mask(); started != 0; started &= started - 1) {
+            const int32_t phy_cell_id = std::countr_zero(started);
+            send_error_indication_l1(SCF_FAPI_SLOT_INDICATION, SCF_ERROR_CODE_MSG_LATE_SLOT_ERR, slot_3gpp.sfn_, slot_3gpp.slot_, phy_cell_id);
+        }
     }
 #ifdef ENABLE_L2_SLT_RSP
     // TODO: remove tx_send_loopback for SHM
@@ -757,6 +766,28 @@ void phy::send_slot_indication(slot_command_api::slot_indication& slot_3gpp)
     }
 #endif
 
+    // Sends one SLOT.indication tagged with the given L1 cell id. Returns false if no buffer was available.
+    auto send_one = [&slot_3gpp](nv::phy_mac_transport& transport, int32_t cell_id) {
+        nv::phy_mac_msg_desc msg_desc;
+        if(transport.tx_alloc(msg_desc) < 0)
+        {
+            return false;
+        }
+        auto fapi = add_scf_fapi_hdr<scf_fapi_slot_ind_t>(msg_desc, SCF_FAPI_SLOT_INDICATION, cell_id, false);
+        auto& slot_ind = *reinterpret_cast<scf_fapi_slot_ind_t*>(fapi);
+        slot_ind.sfn = slot_3gpp.sfn_;
+        slot_ind.slot = slot_3gpp.slot_;
+        NVLOGI_FMT(TAG, "send_slot_indication: Send slot indication SFN {}.{} cell_id={}", static_cast<int>(slot_ind.sfn), static_cast<int>(slot_ind.slot), cell_id);
+        // Send the message over the transport
+        transport.tx_send(msg_desc);
+        return true;
+    };
+
+    // In per-cell mode every started cell gets its own SLOT.indication, as SCF FAPI expects one per PHY instance. Only
+    // cells that have accepted START.request are in the started mask, so the first SLOT.indication that a cell gets
+    // after START.request tells the L2 that this cell runs.
+    const bool per_cell = phy_module().transport_wrapper().get_slot_indication_per_cell();
+
     // Broadcast slot indication to all transport instances
     for (nv::phy_mac_transport* ptransport : phy_module().transport_wrapper().get_transports())
     {
@@ -764,20 +795,31 @@ void phy::send_slot_indication(slot_command_api::slot_indication& slot_3gpp)
         if (!transport.is_started()) {
             continue;
         }
-        nv::phy_mac_msg_desc msg_desc;
-        if(transport.tx_alloc(msg_desc) < 0)
-        {
+        if (!per_cell) {
+            if (!send_one(transport, transport.get_phy_cell_id(0))) {
+                return;
+            }
+            transport.notify(1);
+            continue;
+        }
+        uint64_t started = transport.get_started_cells_mask();
+        int nof_sent = 0;
+        bool alloc_failed = false;
+        while (started != 0) {
+            const int32_t phy_cell_id = std::countr_zero(started);
+            started &= started - 1;
+            if (!send_one(transport, phy_cell_id)) {
+                alloc_failed = true;
+                break;
+            }
+            ++nof_sent;
+        }
+        if (nof_sent != 0) {
+            transport.notify(nof_sent);
+        }
+        if (alloc_failed) {
             return;
         }
-        int32_t cell_id = transport.get_phy_cell_id(0);
-        auto fapi = add_scf_fapi_hdr<scf_fapi_slot_ind_t>(msg_desc, SCF_FAPI_SLOT_INDICATION, cell_id, false);
-        auto& slot_ind = *reinterpret_cast<scf_fapi_slot_ind_t*>(fapi);
-        slot_ind.sfn = slot_3gpp.sfn_;
-        slot_ind.slot = slot_3gpp.slot_;
-        NVLOGI_FMT(TAG, "{}: Send slot indication SFN {}.{}", __FUNCTION__, static_cast<int>(slot_ind.sfn), static_cast<int>(slot_ind.slot));
-        // Send the message over the transport
-        transport.tx_send(msg_desc);
-        transport.notify(1);
     }
 
     metrics_.incr_tx_packet_count(SCF_FAPI_SLOT_INDICATION);

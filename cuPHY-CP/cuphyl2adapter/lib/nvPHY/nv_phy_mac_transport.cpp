@@ -470,6 +470,12 @@ void phy_mac_transport_wrapper::init(yaml::node& node_config, nv_ipc_module_t mo
         wait_all_cell_config = node_config["wait_all_cell_config"].as<int32_t>();
     }
 
+    slot_indication_per_cell = 0;
+    if (node_config.has_key("slot_indication_per_cell")) {
+        slot_indication_per_cell = node_config["slot_indication_per_cell"].as<int32_t>();
+    }
+    NVLOGC_FMT(TAG, "wrapper: wait_all_cell_config={} slot_indication_per_cell={}", wait_all_cell_config, slot_indication_per_cell);
+
     yaml::node transport_node = node_config["transport"];
     if(transport_node.type() == YAML_SEQUENCE_NODE) {
         uint32_t transport_cell_sum = 0;
