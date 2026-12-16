@@ -687,8 +687,16 @@ void phy::send_slot_error_indication(slot_command_api::slot_indication& slot_3gp
         if (!transport.is_started()) {
             continue;
         }
-        int32_t cell_id = transport.get_phy_cell_id(0);
-        send_error_indication_l1(SCF_FAPI_SLOT_INDICATION, SCF_ERROR_CODE_MSG_LATE_SLOT_ERR, slot_3gpp.sfn_, slot_3gpp.slot_, cell_id);
+        if (!phy_module().transport_wrapper().get_slot_indication_per_cell()) {
+            int32_t cell_id = transport.get_phy_cell_id(0);
+            send_error_indication_l1(SCF_FAPI_SLOT_INDICATION, SCF_ERROR_CODE_MSG_LATE_SLOT_ERR, slot_3gpp.sfn_, slot_3gpp.slot_, cell_id);
+            continue;
+        }
+        // In per-cell mode every started cell gets the late-slot error in place of its SLOT.indication.
+        for (uint64_t started = transport.get_started_cells_mask(); started != 0; started &= started - 1) {
+            const int32_t phy_cell_id = std::countr_zero(started);
+            send_error_indication_l1(SCF_FAPI_SLOT_INDICATION, SCF_ERROR_CODE_MSG_LATE_SLOT_ERR, slot_3gpp.sfn_, slot_3gpp.slot_, phy_cell_id);
+        }
     }
 #ifdef ENABLE_L2_SLT_RSP
     // TODO: remove tx_send_loopback for SHM
