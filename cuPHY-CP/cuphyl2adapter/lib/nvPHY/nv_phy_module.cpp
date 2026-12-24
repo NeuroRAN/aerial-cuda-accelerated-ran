@@ -1465,6 +1465,14 @@ bool PHY_module::check_time_threshold(std::chrono::nanoseconds now, uint16_t slo
                                   : EnqueueSkipMask::SKIP_NONE;
             ret = PHYDriverProxy::getInstance().l1_enqueue_phy_work(slot_cmd, skip);
             to_clean = 1;
+            // -2: no aggregation object, buffer or order entity was free, so no task was launched and no SRS.IND will be
+            // sent for this slot. Its CPU_LARGE buffer, reserved while parsing UL_TTI.request, must be released here or
+            // every refused SRS slot leaks one until tx_alloc fails and the L1 stops. Other errors keep the buffer: part
+            // of the slot's tasks may already be running and still use it.
+            if (ret == -2)
+            {
+                clean_srs_ind_buffers = true;
+            }
 #ifdef ENABLE_FAPI_STORE_REPLAY
             // Mode 3 (fapi-to-cplane-direct): defer TX_DATA lane release to the
             // cuphydriver tx_data_release_fn callback, which fires after the PDSCH
